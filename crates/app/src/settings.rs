@@ -16,29 +16,6 @@ pub fn data_dir() -> PathBuf {
     crate::storage::library_dir()
 }
 
-/// Where track waveforms are kept: beside the library database, so they
-/// travel with it and the system does not clear them out.
-pub fn waveform_dir() -> PathBuf {
-    data_dir().join("waveforms")
-}
-
-/// Moves waveforms from the system cache folder, where earlier versions
-/// kept them, to [`waveform_dir`]. Best effort: any that cannot be moved
-/// are made again when needed. A test library (DJCRAFT_DATA_DIR) is left
-/// out of it.
-pub fn move_old_waveforms() {
-    let new = waveform_dir();
-    if std::env::var_os("DJCRAFT_DATA_DIR").is_some() || new.exists() {
-        return;
-    }
-    let Some(old) = dirs::cache_dir().map(|dir| dir.join("djcraft").join("waveforms")) else {
-        return;
-    };
-    if old.is_dir() && std::fs::create_dir_all(data_dir()).is_ok() {
-        let _ = std::fs::rename(old, new);
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeChoice {

@@ -350,6 +350,7 @@ impl Controllers {
             vec![
                 profile.clone(),
                 profile_for_settings("@grv6", settings, scratch_modes)?,
+                profile_for_settings("@opusquad", settings, scratch_modes)?,
             ]
         } else {
             Vec::new()
@@ -937,6 +938,18 @@ mod consent_tests {
         assert!(!c.allowed("deck"));
         assert!(!c.decisions.contains_key("deck"));
     }
+
+    #[test]
+    fn opus_quad_is_available_for_automatic_selection() {
+        let profiles = vec![
+            read_mapping("@bundled").unwrap(),
+            read_mapping("@opusquad").unwrap(),
+        ];
+        assert_eq!(
+            automatic_profile_index(&profiles, 0, &["OPUS-QUAD".into()]),
+            1
+        );
+    }
 }
 
 /// Validate a selected profile before changing the current controller connection.
@@ -946,6 +959,9 @@ pub fn read_mapping(selection: &str) -> Result<Profile, String> {
         "@bundled" => None,
         "@grv6" => {
             return Profile::from_json(include_str!("../../../profiles/alphatheta-ddj-grv6.json"));
+        }
+        "@opusquad" => {
+            return Profile::from_json(include_str!("../../../profiles/alphatheta-opus-quad.json"));
         }
         "" => std::env::var_os("DJCRAFT_CONTROLLER_MAP")
             .map(std::path::PathBuf::from)
@@ -977,6 +993,7 @@ pub fn mapping_choices() -> Vec<(String, String)> {
         (String::new(), "Automatic (detected controller)".into()),
         ("@bundled".into(), "Numark MixTrack Pro II (bundled)".into()),
         ("@grv6".into(), "AlphaTheta DDJ-GRV6 (starter)".into()),
+        ("@opusquad".into(), "AlphaTheta OPUS-QUAD (starter)".into()),
         ("@disabled".into(), "Disabled".into()),
     ];
     if let Ok(entries) = std::fs::read_dir(crate::storage::machine_dir().join("controllers")) {

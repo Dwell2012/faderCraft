@@ -1426,3 +1426,43 @@ fn grv6_slip_hot_cue_returns_on_release() {
         );
     }
 }
+#[test]
+fn opus_quad_profile_parses_and_covers_all_four_decks() {
+    let profile = Profile::from_json(include_str!("../../../profiles/alphatheta-opus-quad.json"))
+        .expect("OPUS-QUAD starter profile must validate");
+    for deck in ["deck_a", "deck_b", "deck_c", "deck_d"] {
+        for suffix in [
+            "play",
+            "cue",
+            "tempo",
+            "jog",
+            "volume",
+            "eq-high",
+            "hot-cue-1",
+        ] {
+            assert!(
+                profile
+                    .mappings
+                    .iter()
+                    .any(|mapping| mapping.id == format!("{deck}-{suffix}")),
+                "missing {deck}-{suffix}"
+            );
+        }
+    }
+}
+
+#[test]
+fn opus_quad_cc_effect_button_acts_only_on_press() {
+    let profile =
+        Profile::from_json(include_str!("../../../profiles/alphatheta-opus-quad.json")).unwrap();
+    let mut bridge = Bridge::new(profile).unwrap();
+    let state = Default::default();
+    let source = Source::Cc {
+        channel: 4,
+        number: 55,
+    };
+    let press = bridge.process("OPUS-QUAD", Event { source, value: 127 }, &state);
+    let release = bridge.process("OPUS-QUAD", Event { source, value: 0 }, &state);
+    assert!(!press.is_empty());
+    assert!(release.is_empty());
+}

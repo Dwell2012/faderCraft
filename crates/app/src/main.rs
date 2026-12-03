@@ -90,7 +90,6 @@ fn main() {
     gpui_kit::application().with_assets(AllAssets).run(|cx| {
         gpui_kit::init(cx);
         let settings = settings::Settings::load(&storage::machine_dir());
-        settings::move_old_waveforms();
         // Views read display settings, such as how tempos are shown, from here.
         cx.set_global(settings.clone());
         settings.apply_theme(cx);
@@ -120,7 +119,7 @@ fn main() {
             }),
             ..Default::default()
         };
-        // -quick skips the stem worker for fast UI checks; other arguments are tracks.
+        // Keep accepting the legacy -quick switch; stem sessions now load on demand.
         let mut quick = false;
         let tracks = std::env::args()
             .skip(1)

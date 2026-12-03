@@ -23,7 +23,9 @@ use djcraft_library::{Camelot, CuePoint, KeyResult, Library, TempoResult};
 const ANALYSIS_VERSION: i64 = 12;
 /// Tempo and key do not need treble, and a lower rate is quicker to decode.
 const ANALYSIS_RATE: u32 = 22_050;
-const MAX_WORKERS: usize = 4;
+// Decoding several full tracks concurrently competes with the deck and UI for
+// memory bandwidth and removable-drive I/O.
+const MAX_WORKERS: usize = 2;
 
 #[derive(Default)]
 pub struct Progress {
@@ -124,12 +126,10 @@ impl Progress {
     }
 }
 
-/// Analyses every track that needs it and stores the results, saving each
-/// track's waveform in `waveform_dir` on the way. Blocking, and busy on
+/// Analyses every track that needs it and stores the results. Blocking, and busy on
 /// several threads; run it off the UI thread.
 pub fn analyse_pending(
     db_path: &Path,
-    waveform_dir: &Path,
     range: TempoRange,
     progress: &Progress,
 ) -> djcraft_library::Result<()> {
@@ -141,7 +141,7 @@ pub fn analyse_pending(
         return Ok(());
     }
 
-    // Leave half the machine free: the user may be mixing meanwhile.
+    // Leave capacity for playback, deck loads, and the library browser.
     let workers = std::thread::available_parallelism()
         .map(|cores| cores.get() / 2)
         .unwrap_or(1)
@@ -173,7 +173,7 @@ pub fn analyse_pending(
                         std::thread::sleep(std::time::Duration::from_millis(25));
                         continue;
                     };
-                    let Some(analysis) = analyse(&path, waveform_dir, range, progress) else {
+                    let Some(analysis) = analyse(&path, range, progress) else {
                         break;
                     };
                     if results.send((id, analysis)).is_err() {
@@ -214,27 +214,17 @@ struct Analysis {
 }
 
 /// A file that cannot be decoded simply has nothing to report.
-fn analyse(
-    path: &Path,
-    waveform_dir: &Path,
-    range: TempoRange,
-    progress: &Progress,
-) -> Option<Analysis> {
+fn analyse(path: &Path, range: TempoRange, progress: &Progress) -> Option<Analysis> {
     if !progress.checkpoint(path) {
         return None;
     }
-    let Ok(track) = Track::decode_cached(path, ANALYSIS_RATE, Some(waveform_dir)) else {
+    let Ok(track) = Track::decode(path, ANALYSIS_RATE) else {
         return Some(Analysis::default());
     };
     if !progress.checkpoint(path) {
         return None;
     }
     let samples = track.mono();
-    // Persist waveform events while this track is already decoded for analysis.
-    let _ = crate::attack_cache::load_or_analyse(&track);
-    if !progress.checkpoint(path) {
-        return None;
-    }
     let tempo = detect_tempo(&samples, ANALYSIS_RATE, range);
     // Cue points sit on the bar lines of a tempo worth trusting.
     if !progress.checkpoint(path) {

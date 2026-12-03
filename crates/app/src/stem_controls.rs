@@ -203,11 +203,9 @@ impl Shell {
             .as_ref()
             .map_or(48000, |engine| engine.sample_rate());
         let root = data_dir().join("stems");
-        let waves = crate::settings::waveform_dir();
         let model = self.settings.stem_model.name();
         let work = cx.background_executor().spawn(async move {
-            let track = Track::decode_cached(&worker_path, rate, Some(&waves))
-                .map_err(|e| e.to_string())?;
+            let track = Track::decode(&worker_path, rate).map_err(|e| e.to_string())?;
             crate::stems::load_or_prepare(&track, &root, true, &progress, model)
         });
         cx.spawn(async move |this, cx| {

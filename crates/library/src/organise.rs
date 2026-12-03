@@ -351,6 +351,21 @@ impl Library {
         Ok(())
     }
 
+    pub fn playlist_entry_position(&self, playlist: i64, entry: i64) -> Result<Option<usize>> {
+        let position = self.conn.query_row(
+            "SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id=?1 AND position <
+             (SELECT position FROM playlist_tracks WHERE playlist_id=?1 AND id=?2)",
+            params![playlist, entry],
+            |row| row.get::<_, i64>(0),
+        )?;
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM playlist_tracks WHERE playlist_id=?1 AND id=?2)",
+            params![playlist, entry],
+            |row| row.get(0),
+        )?;
+        Ok(exists.then_some(position as usize))
+    }
+
     pub fn create_folder(&self, name: &str, parent: Option<i64>) -> Result<PlaylistFolder> {
         self.conn.execute(
             "INSERT INTO playlist_folders (name, parent_id, created_at) VALUES (?1, ?2, ?3)",
@@ -444,13 +459,24 @@ impl Library {
     /// bands and decades, each with its number of tracks, and the tracks
     /// that are missing. Groups with no tracks are left out.
     pub fn groups(&self) -> Result<Vec<GroupCount>> {
-        let tracks = self.tracks(&TrackQuery::default())?;
         let mut genres: HashMap<String, (String, usize)> = HashMap::new();
         let mut bands: HashMap<EnergyBand, usize> = HashMap::new();
         let mut decades: HashMap<i32, usize> = HashMap::new();
         let mut missing = 0;
-        for track in &tracks {
-            let genre = track.genre.trim();
+        let mut statement = self
+            .conn
+            .prepare("SELECT genre, energy, year, missing FROM tracks")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<u8>>(1)?,
+                row.get::<_, Option<i32>>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (genre, energy, year, is_missing) = row?;
+            let genre = genre.trim();
             if !genre.is_empty() {
                 // Spelled however its first track spells it.
                 genres
@@ -458,7 +484,7 @@ impl Library {
                     .or_insert_with(|| (genre.to_string(), 0))
                     .1 += 1;
             }
-            if let Some(energy) = track.energy {
+            if let Some(energy) = energy {
                 let band = EnergyBand::ALL
                     .into_iter()
                     .find(|band| (band.range().0..=band.range().1).contains(&energy));
@@ -466,10 +492,10 @@ impl Library {
                     *bands.entry(band).or_default() += 1;
                 }
             }
-            if let Some(year) = track.year {
+            if let Some(year) = year {
                 *decades.entry(year / 10 * 10).or_default() += 1;
             }
-            if track.missing {
+            if is_missing {
                 missing += 1;
             }
         }
@@ -505,57 +531,80 @@ impl Library {
     /// it and within a few percent of its tempo (or half or double it),
     /// best first. A reference with no tempo has no suggestions.
     pub fn suggest_next(&self, reference: i64, limit: usize) -> Result<Vec<Suggestion>> {
-        let all = self.tracks(&TrackQuery::default())?;
-        let Some(base) = all.iter().find(|track| track.id == reference) else {
+        let Some(base) = self.track(reference)? else {
             return Ok(Vec::new());
         };
         let Some(base_bpm) = base.bpm.filter(|bpm| *bpm > 0.0) else {
             return Ok(Vec::new());
         };
-        let mut found: Vec<(f64, Suggestion)> = all
-            .iter()
-            .filter(|track| track.id != reference && !track.missing)
-            .filter_map(|track| {
-                let bpm = track.bpm.filter(|bpm| *bpm > 0.0)?;
-                // A track at half or double the tempo mixes too.
-                let change = [bpm, bpm * 2.0, bpm / 2.0]
-                    .into_iter()
-                    .map(|bpm| (base_bpm / bpm - 1.0) * 100.0)
-                    .min_by(|a, b| a.abs().total_cmp(&b.abs()))?;
-                if change.abs() > MAX_TEMPO_CHANGE {
-                    return None;
-                }
-                let key_fit = match (base.camelot, track.camelot) {
-                    (Some(a), Some(b)) if a == b => KeyFit::Same,
-                    (Some(a), Some(b)) if a.major == b.major && a.compatible().contains(&b) => {
-                        KeyFit::Adjacent
-                    }
-                    (Some(a), Some(b)) if a.number == b.number => KeyFit::Relative,
-                    (Some(_), Some(_)) => return None,
-                    _ => KeyFit::Unknown,
-                };
-                let key_cost = match key_fit {
-                    KeyFit::Same => 0.0,
-                    KeyFit::Adjacent => 1.0,
-                    KeyFit::Relative => 1.5,
-                    KeyFit::Unknown => 3.0,
-                };
-                let energy_cost = match (base.energy, track.energy) {
-                    (Some(a), Some(b)) => (a as f64 - b as f64).abs() * 0.3,
-                    _ => 0.5,
-                };
-                let cost = key_cost + change.abs() / 2.0 + energy_cost;
-                Some((
-                    cost,
-                    Suggestion {
-                        track: track.clone(),
-                        key_fit,
-                        tempo_change: change,
-                    },
-                ))
-            })
-            .collect();
-        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut found: Vec<(f64, Suggestion)> = Vec::new();
+        let mut offset = 0;
+        loop {
+            let tracks = self.tracks_window(
+                &TrackQuery::default(),
+                None,
+                None,
+                &crate::TrackWindow {
+                    offset,
+                    limit: 256,
+                    sort_column: "id",
+                    descending: false,
+                    locator_prefix: None,
+                },
+            )?;
+            if tracks.is_empty() {
+                break;
+            }
+            offset += tracks.len();
+            found.extend(
+                tracks
+                    .iter()
+                    .filter(|track| track.id != reference && !track.missing)
+                    .filter_map(|track| {
+                        let bpm = track.bpm.filter(|bpm| *bpm > 0.0)?;
+                        // A track at half or double the tempo mixes too.
+                        let change = [bpm, bpm * 2.0, bpm / 2.0]
+                            .into_iter()
+                            .map(|bpm| (base_bpm / bpm - 1.0) * 100.0)
+                            .min_by(|a, b| a.abs().total_cmp(&b.abs()))?;
+                        if change.abs() > MAX_TEMPO_CHANGE {
+                            return None;
+                        }
+                        let key_fit = match (base.camelot, track.camelot) {
+                            (Some(a), Some(b)) if a == b => KeyFit::Same,
+                            (Some(a), Some(b))
+                                if a.major == b.major && a.compatible().contains(&b) =>
+                            {
+                                KeyFit::Adjacent
+                            }
+                            (Some(a), Some(b)) if a.number == b.number => KeyFit::Relative,
+                            (Some(_), Some(_)) => return None,
+                            _ => KeyFit::Unknown,
+                        };
+                        let key_cost = match key_fit {
+                            KeyFit::Same => 0.0,
+                            KeyFit::Adjacent => 1.0,
+                            KeyFit::Relative => 1.5,
+                            KeyFit::Unknown => 3.0,
+                        };
+                        let energy_cost = match (base.energy, track.energy) {
+                            (Some(a), Some(b)) => (a as f64 - b as f64).abs() * 0.3,
+                            _ => 0.5,
+                        };
+                        let cost = key_cost + change.abs() / 2.0 + energy_cost;
+                        Some((
+                            cost,
+                            Suggestion {
+                                track: track.clone(),
+                                key_fit,
+                                tempo_change: change,
+                            },
+                        ))
+                    }),
+            );
+            found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            found.truncate(limit);
+        }
         Ok(found.into_iter().take(limit).map(|(_, s)| s).collect())
     }
 
@@ -564,14 +613,28 @@ impl Library {
     /// length. In each group, the copy best kept comes first: one whose
     /// file is there, in the most playlists, with the largest file.
     pub fn duplicate_groups(&self) -> Result<Vec<DuplicateGroup>> {
-        let tracks = self.tracks(&TrackQuery::default())?;
-        let info: HashMap<i64, (i64, usize)> = {
+        struct Candidate {
+            id: i64,
+            title: String,
+            artist: String,
+            duration: f64,
+            size: i64,
+            playlists: usize,
+        }
+        let tracks: Vec<Candidate> = {
             let mut statement = self.conn.prepare(
-                "SELECT t.id, t.file_size, COUNT(pt.playlist_id) FROM tracks t
+                "SELECT t.id, t.title, t.artist, t.duration, t.file_size, COUNT(pt.playlist_id) FROM tracks t
                  LEFT JOIN playlist_tracks pt ON pt.track_id = t.id GROUP BY t.id",
             )?;
             let rows = statement.query_map([], |row| {
-                Ok((row.get(0)?, (row.get(1)?, row.get::<_, i64>(2)? as usize)))
+                Ok(Candidate {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    artist: row.get(2)?,
+                    duration: row.get(3)?,
+                    size: row.get(4)?,
+                    playlists: row.get::<_, i64>(5)? as usize,
+                })
             })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
@@ -601,41 +664,46 @@ impl Library {
                     .or_default()
                     .push(index);
             }
-            if let Some((size, _)) = info.get(&track.id).filter(|(size, _)| *size > 0) {
-                by_size.entry(*size).or_default().push(index);
+            if track.size > 0 {
+                by_size.entry(track.size).or_default().push(index);
             }
         }
         for candidates in by_name.values().chain(by_size.values()) {
             for (i, &a) in candidates.iter().enumerate() {
                 for &b in &candidates[i + 1..] {
-                    let close = (tracks[a].duration_seconds - tracks[b].duration_seconds).abs()
-                        <= DUPLICATE_SECONDS;
+                    let close =
+                        (tracks[a].duration - tracks[b].duration).abs() <= DUPLICATE_SECONDS;
                     if close {
                         join(a, b, &mut parent);
                     }
                 }
             }
         }
-        let mut groups: HashMap<usize, Vec<Track>> = HashMap::new();
-        for (index, track) in tracks.iter().enumerate() {
+        let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+        for index in 0..tracks.len() {
             let group = root(&mut parent, index);
-            groups.entry(group).or_default().push(track.clone());
+            groups.entry(group).or_default().push(index);
         }
-        let mut groups: Vec<DuplicateGroup> = groups
-            .into_values()
-            .filter(|tracks| tracks.len() > 1)
-            .map(|mut tracks| {
-                tracks.sort_by_key(|track| {
-                    let (size, playlists) = info.get(&track.id).copied().unwrap_or((0, 0));
-                    (
-                        track.missing,
-                        std::cmp::Reverse(playlists),
-                        std::cmp::Reverse(size),
-                    )
-                });
-                DuplicateGroup { tracks }
-            })
-            .collect();
+        let mut duplicate_groups = Vec::new();
+        for indexes in groups.into_values().filter(|group| group.len() > 1) {
+            let mut members = Vec::with_capacity(indexes.len());
+            for index in indexes {
+                if let Some(track) = self.track(tracks[index].id)? {
+                    members.push((track, tracks[index].playlists, tracks[index].size));
+                }
+            }
+            members.sort_by_key(|(track, playlists, size)| {
+                (
+                    track.missing,
+                    std::cmp::Reverse(*playlists),
+                    std::cmp::Reverse(*size),
+                )
+            });
+            duplicate_groups.push(DuplicateGroup {
+                tracks: members.into_iter().map(|(track, _, _)| track).collect(),
+            });
+        }
+        let mut groups = duplicate_groups;
         groups.sort_by_key(|group| {
             (
                 group.tracks[0].artist.to_lowercase(),

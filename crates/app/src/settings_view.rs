@@ -347,17 +347,22 @@ impl SettingsView {
             multiple: false,
             prompt: Some("Choose a faderCraft library folder (local or OneDrive)".into()),
         });
-        cx.spawn(async move |this,cx| {
-            let Ok(Ok(Some(paths)))=paths.await else{return;};
-            let Some(path)=paths.into_iter().next() else{return;};
-            this.update(cx,|this,cx| {
-                this.library_notice=Some(match crate::storage::choose_folder(&path) {
-                    Ok(())=>"Library folder selected. Close and restart faderCraft to use it. Let OneDrive finish syncing before switching computers.".into(),
-                    Err(error)=>format!("Could not select library folder: {error}"),
-                });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.library_notice = crate::storage::choose_folder(&path)
+                    .err()
+                    .map(|error| format!("Could not select library folder: {error}"));
                 cx.notify();
-            }).ok();
-        }).detach();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -895,13 +900,15 @@ impl SettingsView {
                         ),
                         self.row(
                             "Library folder",
-                            self.library_notice.clone().unwrap_or_else(||format!("{} — artwork, stems, cues and a library snapshot. Changes apply after restart; an existing library is opened, an empty folder receives a copy. Use one computer at a time.",crate::storage::configured_folder().display())),
-                            Button::new("choose-library-folder").outline().label("Choose folder…")
-                                .on_click(cx.listener(|this,_,_,cx|this.choose_library(cx))),
+                            self.library_notice.clone().unwrap_or_else(||"Stores global library settings".into()),
+                            div().flex().items_center().gap_4()
+                                .child(self.info(crate::storage::configured_folder().to_string_lossy().into_owned(),cx))
+                                .child(Button::new("choose-library-folder").outline().label("Choose folder…")
+                                    .on_click(cx.listener(|this,_,_,cx|this.choose_library(cx)))),
                             cx,
                         ),
-                        self.row("Local settings", "Audio devices, credentials and the stem runtime stay on this computer.",
-                            self.info(crate::storage::machine_dir().to_string_lossy().into_owned(),cx),cx),
+                        self.row("Local settings file path", "",
+                            self.info(crate::storage::machine_dir().join("settings.json").to_string_lossy().into_owned(),cx),cx),
                     ],
                     cx,
                 ), analysis, tags, music_info]
@@ -1037,13 +1044,13 @@ impl Render for SettingsView {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .gap_6()
-                            .p_8()
-                            .overflow_y_scroll()
                             .child(
                                 div()
                                     .flex()
                                     .items_start()
+                                    .px_8()
+                                    .pt_8()
+                                    .pb_6()
                                     .child(
                                         div()
                                             .flex()
@@ -1072,7 +1079,19 @@ impl Render for SettingsView {
                                             })),
                                     ),
                             )
-                            .children(sections),
+                            .child(
+                                div()
+                                    .id("settings-sections")
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .gap_6()
+                                    .px_8()
+                                    .pb_8()
+                                    .overflow_y_scroll()
+                                    .children(sections),
+                            ),
                     ),
             )
     }

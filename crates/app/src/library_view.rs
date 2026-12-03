@@ -12,9 +12,9 @@ use djcraft_analysis::TempoRange;
 use djcraft_library::lookup::Provider;
 use djcraft_library::{
     AlignOptions, ApplySummary, Camelot, Cleanup, Crate, FolderWatcher, Group, GroupCount,
-    ImportSummary, ImportedPlaylist, Library, PlannedChange, Playlist, PlaylistFolder, Source,
-    SourceKind, TempoResult, Track, TrackEdit, TrackQuery, discover_playlists, read_artwork,
-    read_playlists,
+    ImportSummary, ImportedPlaylist, Library, MemoryMark, PlannedChange, PlayerMetadata, Playlist,
+    PlaylistFolder, Source, SourceKind, TempoResult, Track, TrackEdit, TrackQuery, TrackWindow,
+    discover_playlists, read_artwork, read_playlists,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -40,6 +40,8 @@ use crate::tag_tools::{
 const SCAN_REFRESH: Duration = Duration::from_millis(400);
 /// How often it is refreshed while tracks are being analysed.
 const ANALYSIS_REFRESH: Duration = Duration::from_secs(2);
+const BROWSER_PAGE_SIZE: usize = 400;
+const BROWSER_CHUNK_SIZE: usize = 100;
 
 enum PlaylistPickEvent {
     Import(Vec<ImportedPlaylist>),
@@ -220,7 +222,7 @@ fn format_bpm(bpm: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Field {
     Title,
     Artist,
@@ -235,10 +237,11 @@ enum Field {
     Stems,
 }
 
-/// The four destinations in the compact Perform browser's icon rail.
+/// Destinations in the compact Perform browser's icon rail.
 #[derive(Clone, Copy, PartialEq)]
 enum BrowserSection {
     Folders,
+    Artists,
     Playlists,
     Crates,
     OnlineSources,
@@ -247,6 +250,8 @@ enum BrowserSection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ControllerItem {
     AllTracks,
+    Artist(String),
+    ArtistRelease(String, String),
     Source(i64),
     Subfolder(i64, PathBuf),
     PlaylistFolder(i64),
@@ -265,6 +270,7 @@ impl BrowserSection {
     fn icon_and_label(self) -> (IconName, &'static str) {
         match self {
             Self::Folders => (IconName::FolderOpen, "Folders"),
+            Self::Artists => (IconName::Music, "Artists"),
             Self::Playlists => (IconName::ListMusic, "Playlists"),
             Self::Crates => (IconName::Box, "Crates"),
             Self::OnlineSources => (IconName::Globe, "Online Sources"),
@@ -490,6 +496,9 @@ struct TrackTable {
     /// The columns shown, as places in [`COLUMNS`].
     visible: Vec<usize>,
     stem_states: HashMap<PathBuf, StemState>,
+    paged: bool,
+    has_more: bool,
+    has_previous: bool,
 }
 
 impl TrackTable {
@@ -507,6 +516,9 @@ impl TrackTable {
             keep_order: false,
             visible: (0..COLUMNS.len()).collect(),
             stem_states: HashMap::new(),
+            paged: false,
+            has_more: false,
+            has_previous: false,
         }
     }
 
@@ -540,6 +552,9 @@ impl TrackTable {
     }
 
     fn apply_sort(&mut self) {
+        if self.paged {
+            return;
+        }
         // An unsorted playlist stays in playlist order.
         if (self.playlist.is_some() || self.keep_order) && !self.sorted_by_user() {
             return;
@@ -596,6 +611,36 @@ impl TrackTable {
 }
 
 impl TableDelegate for TrackTable {
+    fn has_more(&self, _: &App) -> bool {
+        self.paged && self.has_more
+    }
+
+    fn load_more(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) {
+        self.has_more = false;
+        let view = self.view.clone();
+        cx.defer(move |cx| {
+            view.update(cx, |view, cx| view.load_next_track_chunk(cx))
+                .ok();
+        });
+    }
+
+    fn visible_rows_changed(
+        &mut self,
+        visible_range: std::ops::Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        if !self.paged || !self.has_previous || visible_range.start > 10 {
+            return;
+        }
+        self.has_previous = false;
+        let view = self.view.clone();
+        cx.defer(move |cx| {
+            view.update(cx, |view, cx| view.load_previous_track_chunk(cx))
+                .ok();
+        });
+    }
+
     fn columns_count(&self, _: &App) -> usize {
         self.visible.len()
     }
@@ -606,7 +651,12 @@ impl TableDelegate for TrackTable {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let (field, name, width) = COLUMNS[self.visible[col_ix]];
-        let column = Column::new(name, name).width(px(width)).sortable();
+        let column = Column::new(name, name).width(px(width));
+        let column = if field == Field::Stems && self.paged {
+            column
+        } else {
+            column.sortable()
+        };
         match field {
             Field::Bpm | Field::Energy | Field::Year | Field::Time => column.text_right(),
             _ => column,
@@ -621,6 +671,18 @@ impl TableDelegate for TrackTable {
         cx: &mut Context<TableState<Self>>,
     ) {
         self.sort = Some((col_ix, sort));
+        if self.paged {
+            let view = self.view.clone();
+            cx.defer(move |cx| {
+                view.update(cx, |view, cx| {
+                    view.page_offset = 0;
+                    view.reload(cx);
+                })
+                .ok();
+            });
+            cx.notify();
+            return;
+        }
         if self.playlist.is_some() && !self.sorted_by_user() {
             // Back to playlist order, which only the database knows.
             let view = self.view.clone();
@@ -688,7 +750,7 @@ impl TableDelegate for TrackTable {
         }
         if let Some(playlist) = self.playlist.filter(|_| !self.smart) {
             // Moving rows only makes sense in the playlist's own order.
-            if !self.sorted_by_user() {
+            if !self.sorted_by_user() && !self.paged {
                 let last = self.tracks.len() as i64 - 1;
                 let at = row_ix as i64;
                 menu = menu.separator();
@@ -930,6 +992,16 @@ pub struct LibraryView {
     section: Section,
     origin: Origin,
     sources: Vec<Source>,
+    artists: Vec<(String, usize)>,
+    selected_artist: Option<String>,
+    artist_releases: Vec<(String, usize)>,
+    selected_artist_release: Option<String>,
+    page_offset: usize,
+    page_has_more: bool,
+    page_context: String,
+    catalog_dirty: bool,
+    browser_query: Option<TrackQuery>,
+    browser_window: Option<TrackWindow>,
     /// The source being shown, or `None` for all tracks.
     selected: Option<i64>,
     selected_subfolder: Option<PathBuf>,
@@ -948,6 +1020,9 @@ pub struct LibraryView {
     table: Entity<TableState<TrackTable>>,
     /// The track shown in the info panel.
     inspected: Option<Track>,
+    memory_marks: Vec<MemoryMark>,
+    player_metadata: PlayerMetadata,
+    player_note: String,
     /// One text box per [`EditField`], in that order.
     fields: [Entity<InputState>; 8],
     artwork: Option<Arc<Image>>,
@@ -1089,6 +1164,16 @@ impl LibraryView {
             section: Section::Library,
             origin: Origin::All,
             sources: Vec::new(),
+            artists: Vec::new(),
+            selected_artist: None,
+            artist_releases: Vec::new(),
+            selected_artist_release: None,
+            page_offset: 0,
+            page_has_more: false,
+            page_context: String::new(),
+            catalog_dirty: true,
+            browser_query: None,
+            browser_window: None,
             selected: None,
             selected_subfolder: None,
             source_subfolders: Vec::new(),
@@ -1104,6 +1189,9 @@ impl LibraryView {
             search,
             table,
             inspected: None,
+            memory_marks: Vec::new(),
+            player_metadata: PlayerMetadata::default(),
+            player_note: String::new(),
             fields,
             artwork: None,
             grid_preview: None,
@@ -1316,13 +1404,13 @@ impl LibraryView {
         let progress = self.analysis.clone();
         let range = self.tempo_range;
         let work = cx.background_spawn(async move {
-            let waveforms = crate::settings::waveform_dir();
-            crate::analysis::analyse_pending(&db_path, &waveforms, range, &progress)
+            crate::analysis::analyse_pending(&db_path, range, &progress)
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
                 this.analysing = false;
+                this.catalog_dirty = true;
                 cx.emit(LibraryEvent::Changed);
                 if std::mem::take(&mut this.reanalyse) {
                     this.analysis.cancel.store(false, AtomicOrdering::Relaxed);
@@ -1350,8 +1438,7 @@ impl LibraryView {
             loop {
                 cx.background_executor().timer(ANALYSIS_REFRESH).await;
                 let analysing = this.update(cx, |this, cx| {
-                    this.reload(cx);
-                    cx.emit(LibraryEvent::Changed);
+                    cx.notify();
                     this.analysing
                 });
                 if !analysing.unwrap_or(false) {
@@ -1420,9 +1507,12 @@ impl LibraryView {
         };
         let in_playlists = self.section == Section::Playlists;
         let in_crates = self.compact && self.browser_section == BrowserSection::Crates;
+        let in_artists = self.compact && self.browser_section == BrowserSection::Artists;
         let query = TrackQuery {
             id: None,
-            source: self.selected.filter(|_| !in_playlists && !in_crates),
+            source: self
+                .selected
+                .filter(|_| !in_playlists && !in_crates && !in_artists),
             playlist: self.playlist.filter(|_| in_playlists),
             crate_id: self.crate_id.filter(|_| in_crates),
             search: self.search.read(cx).value().to_string(),
@@ -1438,12 +1528,61 @@ impl LibraryView {
                 .clone()
                 .filter(|_| !in_playlists && !self.compact),
         };
+        let context = format!(
+            "{query:?}|{:?}|{:?}|{:?}|{in_artists}",
+            self.selected_subfolder, self.selected_artist, self.selected_artist_release
+        );
+        if self.page_context != context {
+            self.page_context = context;
+            self.page_offset = 0;
+        }
         let suggest_for = self
             .suggestion_reference
             .as_ref()
             .map(|(id, _)| *id)
             .or_else(|| self.reference.as_ref().map(|(id, _)| *id))
             .filter(|_| self.compact && self.suggesting);
+        let (sort_column, descending) = {
+            let table = self.table.read(cx);
+            let table = table.delegate();
+            match table.sort {
+                Some((column, ColumnSort::Ascending | ColumnSort::Descending)) => {
+                    let name = match table.field(column) {
+                        Field::Title => "title",
+                        Field::Artist => "artist",
+                        Field::Album => "album",
+                        Field::Genre => "genre",
+                        Field::Bpm => "bpm",
+                        Field::Key => "key",
+                        Field::Energy => "energy",
+                        Field::Year => "year",
+                        Field::Time => "time",
+                        Field::Source => "source",
+                        Field::Stems => "artist",
+                    };
+                    (
+                        name,
+                        matches!(table.sort, Some((_, ColumnSort::Descending))),
+                    )
+                }
+                _ if in_playlists => ("playlist", false),
+                _ => ("artist", false),
+            }
+        };
+        let window = TrackWindow {
+            offset: self.page_offset,
+            limit: BROWSER_CHUNK_SIZE + 1,
+            sort_column,
+            descending,
+            locator_prefix: if !in_playlists && !in_crates && !in_artists {
+                self.selected_subfolder
+                    .as_ref()
+                    .map(|path| format!("{}{}", path.display(), std::path::MAIN_SEPARATOR))
+            } else {
+                None
+            },
+        };
+        let refresh_catalog = self.catalog_dirty || self.source_folders_dirty;
         let loaded = (|| {
             let mut tracks: Vec<Track> = if let Some(reference) = suggest_for {
                 library
@@ -1455,31 +1594,46 @@ impl LibraryView {
                 || (in_crates && query.crate_id.is_none())
             {
                 Vec::new()
+            } else if in_artists {
+                match self.selected_artist.as_deref() {
+                    Some(artist) => library.tracks_window(
+                        &query,
+                        Some(artist),
+                        self.selected_artist_release.as_deref(),
+                        &window,
+                    )?,
+                    None => Vec::new(),
+                }
             } else {
-                library.tracks(&query)?
+                library.tracks_window(&query, None, None, &window)?
             };
-            if !in_playlists
-                && !in_crates
-                && let (Some(source), Some(folder)) = (self.selected, &self.selected_subfolder)
-            {
-                if let Some(root) = library.source(source)? {
-                    let path = Path::new(&root.location).join(folder);
-                    tracks.retain(|track| track.path.starts_with(&path));
+            let has_more = suggest_for.is_none() && tracks.len() > BROWSER_CHUNK_SIZE;
+            tracks.truncate(BROWSER_CHUNK_SIZE);
+            if refresh_catalog {
+                self.key_counts = library.key_counts()?;
+                if !self.compact {
+                    self.groups = library.groups()?;
+                    self.folders = library.folders()?;
                 }
             }
-            self.key_counts = library.key_counts()?;
-            if !self.compact {
-                self.groups = library.groups()?;
-                self.folders = library.folders()?;
-            }
-            let mut played: HashSet<PathBuf> = library
-                .play_history(library.current_set()?)?
-                .into_iter()
-                .map(|entry| entry.path)
-                .collect();
-            played.extend(library.folder_played_paths()?);
+            let played = library.played_paths_for(
+                &tracks
+                    .iter()
+                    .map(|track| track.path.clone())
+                    .collect::<Vec<_>>(),
+            )?;
             Ok::<_, djcraft_library::Error>((
                 library.sources()?,
+                None::<Vec<(String, usize)>>,
+                if in_artists {
+                    self.selected_artist
+                        .as_deref()
+                        .map(|artist| library.artist_releases(artist))
+                        .transpose()?
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
                 self.source_folders_dirty
                     .then(|| library.source_subfolders())
                     .transpose()?,
@@ -1487,11 +1641,30 @@ impl LibraryView {
                 library.crates()?,
                 tracks,
                 played,
+                has_more,
             ))
         })();
         match loaded {
-            Ok((sources, subfolders, playlists, crates, tracks, played)) => {
+            Ok((
+                sources,
+                artists,
+                artist_releases,
+                subfolders,
+                playlists,
+                crates,
+                tracks,
+                played,
+                has_more,
+            )) => {
+                self.page_has_more = has_more;
+                self.browser_query = suggest_for.is_none().then_some(query.clone());
+                self.browser_window = suggest_for.is_none().then_some(window.clone());
                 self.sources = sources;
+                if let Some(artists) = artists {
+                    self.artists = artists;
+                }
+                self.catalog_dirty = false;
+                self.artist_releases = artist_releases;
                 if let Some(subfolders) = subfolders {
                     self.source_folder_parents = subfolders
                         .iter()
@@ -1516,6 +1689,9 @@ impl LibraryView {
                     table.smart = smart;
                     // Suggestions come best first; a sort would hide that.
                     table.keep_order = suggest_for.is_some();
+                    table.paged = suggest_for.is_none();
+                    table.has_more = has_more;
+                    table.has_previous = self.page_offset > 0;
                     table.set_tracks(tracks, playlists, crates, query.playlist, query.crate_id);
                     cx.notify();
                 });
@@ -1523,6 +1699,137 @@ impl LibraryView {
             Err(error) => self.error = Some(error.to_string().into()),
         }
         cx.notify();
+    }
+
+    fn load_next_track_chunk(&mut self, cx: &mut Context<Self>) {
+        let (Some(library), Some(query), Some(template)) =
+            (&self.library, &self.browser_query, &self.browser_window)
+        else {
+            return;
+        };
+        let current = self.table.read(cx).delegate().tracks.len();
+        if !self.page_has_more {
+            return;
+        }
+        let visible_start = self.table.read(cx).visible_range().rows().start;
+        let window = TrackWindow {
+            offset: self.page_offset + current,
+            limit: BROWSER_CHUNK_SIZE + 1,
+            ..template.clone()
+        };
+        let in_artists = self.compact && self.browser_section == BrowserSection::Artists;
+        let result = library.tracks_window(
+            query,
+            in_artists
+                .then(|| self.selected_artist.as_deref())
+                .flatten(),
+            in_artists
+                .then(|| self.selected_artist_release.as_deref())
+                .flatten(),
+            &window,
+        );
+        match result {
+            Ok(mut tracks) => {
+                let count = window.limit - 1;
+                self.page_has_more = tracks.len() > count;
+                tracks.truncate(count);
+                match library.played_paths_for(
+                    &tracks
+                        .iter()
+                        .map(|track| track.path.clone())
+                        .collect::<Vec<_>>(),
+                ) {
+                    Ok(played) => {
+                        let removed = (current + tracks.len()).saturating_sub(BROWSER_PAGE_SIZE);
+                        self.page_offset += removed;
+                        self.table.update(cx, |table, cx| {
+                            let delegate = table.delegate_mut();
+                            delegate.tracks.extend(tracks);
+                            if removed > 0 {
+                                delegate.tracks.drain(..removed);
+                            }
+                            delegate.played.extend(played);
+                            delegate.played.retain(|path| {
+                                delegate.tracks.iter().any(|track| &track.path == path)
+                            });
+                            delegate.has_more = self.page_has_more;
+                            delegate.has_previous = self.page_offset > 0;
+                            if removed > 0 {
+                                table.scroll_to_row(visible_start.saturating_sub(removed), cx);
+                            }
+                            cx.notify();
+                        });
+                    }
+                    Err(error) => self.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            }
+            Err(error) => self.error = Some(error.to_string().into()),
+        }
+    }
+
+    fn load_previous_track_chunk(&mut self, cx: &mut Context<Self>) {
+        let (Some(library), Some(query), Some(template)) =
+            (&self.library, &self.browser_query, &self.browser_window)
+        else {
+            return;
+        };
+        if self.page_offset == 0 {
+            return;
+        }
+        let visible_start = self.table.read(cx).visible_range().rows().start;
+        let count = self.page_offset.min(BROWSER_CHUNK_SIZE);
+        let window = TrackWindow {
+            offset: self.page_offset - count,
+            limit: count,
+            ..template.clone()
+        };
+        let in_artists = self.compact && self.browser_section == BrowserSection::Artists;
+        let result = library.tracks_window(
+            query,
+            in_artists
+                .then(|| self.selected_artist.as_deref())
+                .flatten(),
+            in_artists
+                .then(|| self.selected_artist_release.as_deref())
+                .flatten(),
+            &window,
+        );
+        match result {
+            Ok(tracks) => {
+                let added = tracks.len();
+                if added == 0 {
+                    return;
+                }
+                match library.played_paths_for(
+                    &tracks
+                        .iter()
+                        .map(|track| track.path.clone())
+                        .collect::<Vec<_>>(),
+                ) {
+                    Ok(played) => {
+                        self.page_offset -= added;
+                        self.page_has_more = true;
+                        self.table.update(cx, |table, cx| {
+                            let delegate = table.delegate_mut();
+                            delegate.tracks.splice(0..0, tracks);
+                            delegate.tracks.truncate(BROWSER_PAGE_SIZE);
+                            delegate.played.extend(played);
+                            delegate.played.retain(|path| {
+                                delegate.tracks.iter().any(|track| &track.path == path)
+                            });
+                            delegate.has_more = true;
+                            delegate.has_previous = self.page_offset > 0;
+                            table.scroll_to_row(visible_start + added, cx);
+                            cx.notify();
+                        });
+                        cx.notify();
+                    }
+                    Err(error) => self.error = Some(error.to_string().into()),
+                }
+            }
+            Err(error) => self.error = Some(error.to_string().into()),
+        }
     }
 
     fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -1550,6 +1857,12 @@ impl LibraryView {
         self.browser_section = section;
         match section {
             BrowserSection::Folders => self.show_section(Section::Library, cx),
+            BrowserSection::Artists => {
+                self.section = Section::Library;
+                self.selected_artist = None;
+                self.selected_artist_release = None;
+                self.reload(cx);
+            }
             BrowserSection::Playlists => self.show_section(Section::Playlists, cx),
             BrowserSection::Crates => {
                 self.section = Section::Library;
@@ -1841,6 +2154,21 @@ impl LibraryView {
                 djcraft_library::artwork::cached_path(&crate::settings::data_dir(), &relative)
             });
         self.inspected = Some(track);
+        self.memory_marks = self
+            .library
+            .as_ref()
+            .and_then(|library| library.memory_marks(id).ok())
+            .unwrap_or_default();
+        self.player_metadata = self
+            .library
+            .as_ref()
+            .and_then(|library| library.player_metadata(id).ok())
+            .unwrap_or_default();
+        self.player_note = self
+            .library
+            .as_ref()
+            .and_then(|library| library.folder_note(id).ok().flatten())
+            .unwrap_or_default();
         let preview_path = path.clone();
         cx.spawn(async move |this, cx| {
             let preview = cx
@@ -2668,6 +2996,125 @@ impl LibraryView {
                             this.change_library(|library| library.clear_beat_grid_anchor(track_id), cx);
                         }))))
             })
+            .child(div().flex().flex_col().gap_1().p_2().border_1().border_color(border)
+                .child(div().text_xs().font_weight(FontWeight::BOLD).child("Player metadata"))
+                .child(div().flex().gap_1()
+                    .child(Button::new("player-rating").xsmall().outline()
+                        .label(format!("Rating: {}", self.player_metadata.rating.map(|r| r.to_string()).unwrap_or_else(|| "—".into())))
+                        .dropdown_menu({ let view = cx.weak_entity(); move |mut menu, _, _| {
+                            for rating in 0..=5u8 {
+                                let view = view.clone();
+                                menu = menu.item(PopupMenuItem::new(format!("{rating} stars")).on_click(move |_, _, cx| {
+                                    view.update(cx, |this, cx| { let mut metadata = this.player_metadata.clone();
+                                        metadata.rating = Some(rating); this.save_player_metadata(track_id, metadata, cx); }).ok();
+                                }));
+                            }
+                            menu
+                        }}))
+                    .child(Button::new("player-colour").xsmall().outline().label("Track colour")
+                        .dropdown_menu({ let view = cx.weak_entity(); move |mut menu, _, _| {
+                            let choices = [("None", None), ("Pink", Some(0xff007f)), ("Red", Some(0xff0000)),
+                                ("Orange", Some(0xffa500)), ("Yellow", Some(0xffff00)),
+                                ("Green", Some(0x00ff00)), ("Aqua", Some(0x25fde9)),
+                                ("Blue", Some(0x0000ff)), ("Purple", Some(0x660099))];
+                            for (name, colour) in choices {
+                                let view = view.clone();
+                                menu = menu.item(PopupMenuItem::new(name).on_click(move |_, _, cx| {
+                                    view.update(cx, |this, cx| { let mut metadata = this.player_metadata.clone();
+                                        metadata.colour = colour; this.save_player_metadata(track_id, metadata, cx); }).ok();
+                                }));
+                            }
+                            menu
+                        }})))
+                .child(Button::new("player-tags").xsmall().outline()
+                    .label(if self.player_metadata.tags.is_empty() { "My Tags…".into() }
+                        else { format!("My Tags: {}", self.player_metadata.tags.join(", ")) })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let initial = this.player_metadata.tags.join(", ");
+                        this.ask_name("My Tags (comma-separated)", &initial, "Save", move |this, value, cx| {
+                            let mut metadata = this.player_metadata.clone();
+                            metadata.tags = value.split(',').map(str::trim).filter(|s| !s.is_empty())
+                                .map(str::to_owned).collect();
+                            this.save_player_metadata(track_id, metadata, cx);
+                        }, window, cx);
+                    })))
+                .child(Button::new("player-comment").xsmall().outline()
+                    .label(if self.player_note.is_empty() { "Comment…".into() }
+                        else { format!("Comment: {}", self.player_note) })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let initial = this.player_note.clone();
+                        this.ask_name("Track comment", &initial, "Save", move |this, value, cx| {
+                            if let Some(library) = &this.library {
+                                match library.set_folder_note(track_id, &value) {
+                                    Ok(()) => this.player_note = value,
+                                    Err(error) => this.error = Some(error.to_string().into()),
+                                }
+                            }
+                            cx.notify();
+                        }, window, cx);
+                    })))
+            )
+            .child(div().flex().flex_col().gap_1().p_2().border_1().border_color(border)
+                .child(div().text_xs().font_weight(FontWeight::BOLD).child("Memory cues & loops"))
+                .children(self.memory_marks.iter().enumerate().map(|(index, mark)| {
+                    let when = match mark.end_seconds {
+                        Some(end) => format!("{:.3}–{:.3}s", mark.start_seconds, end),
+                        None => format!("{:.3}s", mark.start_seconds),
+                    };
+                    let name = if mark.name.is_empty() { when.clone() } else { format!("{} · {}", mark.name, when) };
+                    let active = mark.active;
+                    let loop_mark = mark.end_seconds.is_some();
+                    let label = mark.name.clone();
+                    let colour = mark.colour;
+                    let view = cx.weak_entity();
+                    div().flex().items_center().gap_1()
+                        .child(div().flex_1().text_xs().child(name))
+                        .child(Button::new(("memory-name",index)).xsmall().outline().label("Name")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.ask_name("Memory marker name", &label, "Save", move |this, name, cx| {
+                                    let mut marks = this.memory_marks.clone();
+                                    if let Some(mark) = marks.get_mut(index) { mark.name = name; }
+                                    this.save_memory_marks(track_id, marks, cx);
+                                }, window, cx);
+                            })))
+                        .child(Button::new(("memory-colour",index)).xsmall().outline().label("Colour")
+                            .dropdown_menu(move |mut menu, _, _| {
+                                let choices = [("None", None), ("Pink", Some(0xff007f)),
+                                    ("Red", Some(0xff0000)), ("Orange", Some(0xffa500)),
+                                    ("Yellow", Some(0xffff00)), ("Green", Some(0x00ff00)),
+                                    ("Aqua", Some(0x25fde9)), ("Blue", Some(0x0000ff)),
+                                    ("Purple", Some(0x660099))];
+                                for (name, rgb) in choices {
+                                    let view = view.clone();
+                                    menu = menu.item(PopupMenuItem::new(name).checked(colour == rgb)
+                                        .on_click(move |_, _, cx| { view.update(cx, |this, cx| {
+                                            let mut marks = this.memory_marks.clone();
+                                            if let Some(mark) = marks.get_mut(index) { mark.colour = rgb; }
+                                            this.save_memory_marks(track_id, marks, cx);
+                                        }).ok(); }));
+                                }
+                                menu
+                            }))
+                        .when(loop_mark, |row| row.child(Button::new(("memory-active",index)).xsmall().outline()
+                            .label(if active { "Active" } else { "Arm" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut marks = this.memory_marks.clone();
+                                for mark in &mut marks { mark.active = false; }
+                                if !active { if let Some(mark) = marks.get_mut(index) { mark.active = true; } }
+                                this.save_memory_marks(track_id, marks, cx);
+                            }))))
+                        .child(Button::new(("memory-remove",index)).xsmall().outline().label("×")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut marks = this.memory_marks.clone();
+                                if index < marks.len() { marks.remove(index); }
+                                this.save_memory_marks(track_id, marks, cx);
+                            })))
+                }))
+                .child(div().flex().gap_1()
+                    .child(Button::new("memory-add-cue").xsmall().outline().label("Add cue…")
+                        .on_click(cx.listener(move |this, _, window, cx| this.ask_memory_mark(track_id, false, window, cx))))
+                    .child(Button::new("memory-add-loop").xsmall().outline().label("Add loop…")
+                        .on_click(cx.listener(move |this, _, window, cx| this.ask_memory_mark(track_id, true, window, cx))))))
             .child(
                 div()
                     .flex()
@@ -2855,6 +3302,16 @@ impl LibraryView {
                     }
                 }
             }
+            BrowserSection::Artists => {
+                for (artist, _) in &self.artists {
+                    items.push(ControllerItem::Artist(artist.clone()));
+                    if self.selected_artist.as_ref() == Some(artist) {
+                        items.extend(self.artist_releases.iter().map(|(release, _)| {
+                            ControllerItem::ArtistRelease(artist.clone(), release.clone())
+                        }));
+                    }
+                }
+            }
             BrowserSection::Playlists => self.controller_playlist_items(None, &mut items),
             BrowserSection::Crates => self.controller_crate_items(None, &mut items),
             BrowserSection::OnlineSources => {}
@@ -2891,6 +3348,20 @@ impl LibraryView {
         self.controller_item = Some(item.clone());
         match item {
             ControllerItem::AllTracks => self.select(None, cx),
+            ControllerItem::Artist(artist) => {
+                self.browser_section = BrowserSection::Artists;
+                self.section = Section::Library;
+                self.selected_artist = Some(artist);
+                self.selected_artist_release = None;
+                self.reload(cx);
+            }
+            ControllerItem::ArtistRelease(artist, release) => {
+                self.browser_section = BrowserSection::Artists;
+                self.section = Section::Library;
+                self.selected_artist = Some(artist);
+                self.selected_artist_release = Some(release);
+                self.reload(cx);
+            }
             ControllerItem::Source(id) => self.select(Some(id), cx),
             ControllerItem::Subfolder(id, path) => self.select_subfolder(id, path, cx),
             ControllerItem::PlaylistFolder(_) => cx.notify(),
@@ -3078,6 +3549,16 @@ impl LibraryView {
                             self.section == Section::Library
                                 && self.selected.is_none()
                                 && self.crate_id.is_none()
+                        }
+                        ControllerItem::Artist(artist) => {
+                            self.browser_section == BrowserSection::Artists
+                                && self.selected_artist.as_ref() == Some(artist)
+                                && self.selected_artist_release.is_none()
+                        }
+                        ControllerItem::ArtistRelease(artist, release) => {
+                            self.browser_section == BrowserSection::Artists
+                                && self.selected_artist.as_ref() == Some(artist)
+                                && self.selected_artist_release.as_ref() == Some(release)
                         }
                         ControllerItem::Source(id) => {
                             self.section == Section::Library
@@ -3319,8 +3800,76 @@ impl LibraryView {
         if let Err(error) = change(library) {
             self.error = Some(error.to_string().into());
         }
+        self.catalog_dirty = true;
         self.reload(cx);
         cx.emit(LibraryEvent::Changed);
+    }
+
+    fn save_memory_marks(&mut self, id: i64, marks: Vec<MemoryMark>, cx: &mut Context<Self>) {
+        let Some(library) = &self.library else { return };
+        match library.set_memory_marks(id, &marks) {
+            Ok(()) => self.memory_marks = marks,
+            Err(error) => self.error = Some(error.to_string().into()),
+        }
+        cx.notify();
+    }
+
+    fn save_player_metadata(&mut self, id: i64, metadata: PlayerMetadata, cx: &mut Context<Self>) {
+        let Some(library) = &self.library else { return };
+        match library.set_player_metadata(id, &metadata) {
+            Ok(()) => self.player_metadata = metadata,
+            Err(error) => self.error = Some(error.to_string().into()),
+        }
+        cx.notify();
+    }
+
+    fn ask_memory_mark(
+        &mut self,
+        id: i64,
+        loop_mark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask_name(
+            if loop_mark {
+                "Memory loop (start-end seconds)"
+            } else {
+                "Memory cue (seconds)"
+            },
+            if loop_mark { "0.000-4.000" } else { "0.000" },
+            "Add",
+            move |this, value, cx| {
+                let pieces: Vec<_> = value.split('-').map(str::trim).collect();
+                let valid_count = if loop_mark {
+                    pieces.len() == 2
+                } else {
+                    pieces.len() == 1
+                };
+                let start = pieces.first().and_then(|s| s.parse::<f64>().ok());
+                let end = if loop_mark {
+                    pieces.get(1).and_then(|s| s.parse::<f64>().ok())
+                } else {
+                    None
+                };
+                if !valid_count || start.is_none() || loop_mark && end.is_none() {
+                    this.error = Some("Enter seconds as 12.500 or a loop as 12.500-16.500".into());
+                    cx.notify();
+                    return;
+                }
+                let mut marks = this.memory_marks.clone();
+                marks.push(MemoryMark {
+                    start_seconds: start.unwrap(),
+                    end_seconds: end,
+                    name: String::new(),
+                    colour: None,
+                    active: false,
+                });
+                marks.sort_by(|a, b| a.start_seconds.total_cmp(&b.start_seconds));
+                this.save_memory_marks(id, marks, cx);
+            },
+            window,
+            cx,
+        );
     }
 
     /// Opens the smart playlist editor, for a new one or to change one.
@@ -3576,14 +4125,8 @@ impl LibraryView {
         };
         self.change_library(
             |library| {
-                let tracks = library.tracks(&TrackQuery {
-                    playlist: Some(playlist),
-                    ..Default::default()
-                })?;
-                if tracks.iter().any(|row| row.playlist_entry == Some(track))
-                    && let Some(to) = tracks
-                        .iter()
-                        .position(|row| row.playlist_entry == Some(target))
+                if library.playlist_entry_position(playlist, track)?.is_some()
+                    && let Some(to) = library.playlist_entry_position(playlist, target)?
                 {
                     library.move_in_playlist(playlist, track, to)?;
                 }
@@ -4398,6 +4941,133 @@ impl LibraryView {
                             cx,
                         );
                     })),
+            )
+    }
+
+    fn artist_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected_index = self.selected_artist.as_ref().and_then(|selected| {
+            self.artists
+                .iter()
+                .position(|(artist, _)| artist == selected)
+        });
+        let release_count = if selected_index.is_some() {
+            self.artist_releases.len()
+        } else {
+            0
+        };
+        let row_count = self.artists.len() + release_count;
+        div()
+            .flex()
+            .flex_col()
+            .w(px(240.))
+            .min_h_0()
+            .p_2()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_lg()
+            .child(
+                div()
+                    .text_sm()
+                    .child(format!("Artists ({})", self.artists.len())),
+            )
+            .child(
+                uniform_list(
+                    "artist-list",
+                    row_count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        let hover = cx.theme().secondary;
+                        range
+                            .map(|index| {
+                                if let Some(artist_index) = selected_index
+                                    && index > artist_index
+                                    && index <= artist_index + release_count
+                                {
+                                    let (release, count) =
+                                        &this.artist_releases[index - artist_index - 1];
+                                    let artist = this.artists[artist_index].0.clone();
+                                    let album = release.clone();
+                                    return div()
+                                        .id(index)
+                                        .flex()
+                                        .items_center()
+                                        .h(px(30.))
+                                        .text_sm()
+                                        .gap(px(4.))
+                                        .pl(px(24.))
+                                        .pr_2()
+                                        .when(
+                                            this.selected_artist_release.as_deref()
+                                                == Some(release.as_str()),
+                                            |row| row.bg(hover),
+                                        )
+                                        .hover(|style| style.bg(hover))
+                                        .child(Icon::new(IconName::Disc3).xsmall())
+                                        .child(div().flex_1().min_w_0().truncate().child(
+                                            if release.is_empty() {
+                                                "Unknown release".to_string()
+                                            } else {
+                                                release.clone()
+                                            },
+                                        ))
+                                        .child(div().text_xs().child(count.to_string()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_artist = Some(artist.clone());
+                                            this.selected_artist_release = Some(album.clone());
+                                            this.controller_item =
+                                                Some(ControllerItem::ArtistRelease(
+                                                    artist.clone(),
+                                                    album.clone(),
+                                                ));
+                                            this.reload(cx);
+                                        }));
+                                }
+                                let artist_index =
+                                    if selected_index.is_some_and(|selected| index > selected) {
+                                        index - release_count
+                                    } else {
+                                        index
+                                    };
+                                let (artist, count) = &this.artists[artist_index];
+                                let name = artist.clone();
+                                let expanded = selected_index == Some(artist_index);
+                                div()
+                                    .id(index)
+                                    .flex()
+                                    .items_center()
+                                    .h(px(30.))
+                                    .text_sm()
+                                    .gap(px(4.))
+                                    .px_2()
+                                    .when(
+                                        expanded && this.selected_artist_release.is_none(),
+                                        |row| row.bg(hover),
+                                    )
+                                    .hover(|style| style.bg(hover))
+                                    .child(
+                                        Icon::new(if expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .xsmall(),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().truncate().child(artist.clone()),
+                                    )
+                                    .child(div().text_xs().child(count.to_string()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_artist = Some(name.clone());
+                                        this.selected_artist_release = None;
+                                        this.controller_item =
+                                            Some(ControllerItem::Artist(name.clone()));
+                                        this.reload(cx);
+                                    }))
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .flex_1()
+                .min_h_0(),
             )
     }
 
@@ -5234,11 +5904,18 @@ impl LibraryView {
         } else if self.analysing {
             let done = self.analysis.done.load(AtomicOrdering::Relaxed);
             let total = self.analysis.total.load(AtomicOrdering::Relaxed);
-            format!("{count} tracks · analysing {done} of {total}…")
-        } else if count == 1 {
-            "1 track".into()
+            format!("{} shown · analysing {done} of {total}…", count)
+        } else if self.suggesting && self.compact {
+            format!("{count} suggestions")
+        } else if count > 0 {
+            format!(
+                "{}–{}{}",
+                self.page_offset + 1,
+                self.page_offset + count,
+                if self.page_has_more { "+" } else { "" }
+            )
         } else {
-            format!("{count} tracks")
+            "No tracks".into()
         };
 
         div()
@@ -5257,7 +5934,7 @@ impl LibraryView {
                             .w(px(320.))
                             .child(Input::new(&self.search).cleanable(true)),
                     )
-                    .child(Button::new("queue-view").small().outline().label("Queue all").tooltip("Append the displayed tracks to Automix in this order").on_click(cx.listener(|this,_,_,cx|this.queue_view(cx))))
+                    .child(Button::new("queue-view").small().outline().label("Queue page").tooltip("Append the displayed tracks on this page to Automix in this order").on_click(cx.listener(|this,_,_,cx|this.queue_view(cx))))
                     .child(Button::new("refresh-library").small().outline()
                         .label(if self.running_scans > 0 { "Refreshing…" } else { "Refresh" })
                         .tooltip("Rescan all added music folders for new and changed tracks.")
@@ -5393,6 +6070,14 @@ impl Render for LibraryView {
                         .min_h_0()
                         .gap(px(4.))
                         .child(self.folders(cx))
+                        .child(self.track_pane(None, cx)),
+                    BrowserSection::Artists => div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .gap(px(4.))
+                        .child(self.artist_list(cx))
                         .child(self.track_pane(None, cx)),
                     BrowserSection::Playlists => div()
                         .flex()

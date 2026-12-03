@@ -18,6 +18,14 @@ added folders. Playlist names, membership and order are the playlist data;
 there is no additional per-playlist metadata file. Machine settings and
 controller mappings remain outside music folders.
 
+For a portable drive, choose a `faderCraft` library folder on that drive in
+Settings > Library. Its `library.snapshot.db` carries playlist and crate IDs,
+membership, order and hierarchy. Each computer stores the selected folder path
+locally; the app publishes the portable snapshot on normal shutdown. If music
+and the library folder are siblings on the drive, startup reconnects a missing
+music source after a drive-letter change when its folder metadata file exists.
+Other layouts still need the relink tools.
+
 When an existing folder is first used with this format, faderCraft seeds its
 database from the current library. Existing hot-cue, appearance, saved-loop and
 preparation JSON entries are copied into folder databases when loaded. The old

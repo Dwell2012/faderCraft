@@ -312,8 +312,7 @@ impl FlowView {
         };
         if self.player.is_none() {
             match Engine::new() {
-                Ok(mut player) => {
-                    player.set_cache_dir(crate::settings::waveform_dir());
+                Ok(player) => {
                     self.player = Some(player);
                 }
                 Err(error) => {

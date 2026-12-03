@@ -469,7 +469,7 @@ impl Shell {
     pub fn new(
         tracks: Vec<String>,
         mut settings: Settings,
-        quick: bool,
+        _quick: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -500,7 +500,6 @@ impl Shell {
                         },
                     );
                 }
-                engine.set_cache_dir(crate::settings::waveform_dir());
                 let _ = engine.apply(
                     Role::Host,
                     Action::Mixer {
@@ -593,7 +592,7 @@ impl Shell {
         });
         let analysis_progress = library.read(cx).analysis_progress();
         let mut shell = Self {
-            stems_starting: !quick,
+            stems_starting: false,
             automix: Default::default(),
             saved_queue: Vec::new(),
             automix_notice: String::new(),
@@ -731,22 +730,8 @@ impl Shell {
             controller_loop_press: [None; DECKS],
             loop_notice: std::array::from_fn(|_| String::new()),
         };
-        if !quick {
-            let model = shell.settings.stem_model.name();
-            let warmup = cx
-                .background_executor()
-                .spawn(async move { crate::stems::warm_up(model) });
-            cx.spawn(async move |this, cx| {
-                if let Err(error) = warmup.await {
-                    eprintln!("Stem startup: {error}");
-                }
-                let _ = this.update(cx, |this, cx| {
-                    this.stems_starting = false;
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
+        // The separation worker creates the ONNX session on its first job.
+        // Keeping startup free of that model leaves memory for browsing.
         for (deck, path) in tracks.into_iter().take(DECKS).enumerate() {
             shell.send(deck, DeckAction::Load { path });
         }

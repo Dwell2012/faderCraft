@@ -28,6 +28,19 @@ static SESSION: OnceLock<Session> = OnceLock::new();
 pub fn machine_dir() -> PathBuf {
     std::env::var_os("DJCRAFT_DATA_DIR")
         .map(PathBuf::from)
+        .or_else(|| {
+            // A debug executable launched directly (rather than through the
+            // development shell) must open the same configured collection.
+            if cfg!(debug_assertions) {
+                let directory = dirs::data_local_dir()?.join("DJCraft-Development");
+                directory
+                    .join("library-location.json")
+                    .exists()
+                    .then_some(directory)
+            } else {
+                None
+            }
+        })
         .or_else(|| dirs::data_dir().map(|p| p.join("djcraft")))
         .unwrap_or_else(std::env::temp_dir)
 }
@@ -45,18 +58,45 @@ pub fn database_path() -> PathBuf {
         .unwrap_or_else(|| machine_dir().join("library.db"))
 }
 
+fn plain_windows_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let plain = text
+        .strip_prefix(r"\\?\")
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'));
+    plain
+        .map(PathBuf::from)
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 pub fn configured_folder() -> PathBuf {
     std::fs::read(machine_dir().join("library-location.json"))
         .ok()
-        .and_then(|b| serde_json::from_slice::<Location>(&b).ok())
-        .map(|l| l.folder)
+        .and_then(|bytes| serde_json::from_slice::<Location>(&bytes).ok())
+        .map(|location| plain_windows_path(&location.folder))
         .unwrap_or_else(library_dir)
 }
 
 /// Choosing a location takes effect after restart, so open connections never switch.
 pub fn choose_folder(folder: &Path) -> io::Result<()> {
     std::fs::create_dir_all(folder)?;
-    let folder = folder.canonicalize()?;
+    let selected = plain_windows_path(&folder.canonicalize()?);
+    // Picking a drive itself means a new portable library on that drive,
+    // rather than placing application files beside the user's music.
+    let drive_root = selected.file_name().is_none();
+    let folder = if drive_root {
+        selected.join("faderCraft")
+    } else {
+        selected
+    };
+    std::fs::create_dir_all(&folder)?;
+    if drive_root {
+        let published = folder.join("library.snapshot.db");
+        if !published.exists() {
+            Library::open_in_memory()
+                .and_then(|library| library.snapshot(&published))
+                .map_err(io::Error::other)?;
+        }
+    }
     let location = Location {
         folder,
         seed_folder: library_dir(),
@@ -219,10 +259,18 @@ fn open_portable(local: &Path, location: &Location) -> io::Result<Session> {
 pub fn initialize() -> io::Result<()> {
     let local = machine_dir();
     let session = match std::fs::read(local.join("library-location.json")) {
-        Ok(bytes) => open_portable(
-            &local,
-            &serde_json::from_slice(&bytes).map_err(io::Error::other)?,
-        )?,
+        Ok(bytes) => {
+            let mut location: Location =
+                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            // Upgrade a previously saved drive-root selection on first restart.
+            if location.folder.file_name().is_none() {
+                choose_folder(&location.folder)?;
+                location =
+                    serde_json::from_slice(&std::fs::read(local.join("library-location.json"))?)
+                        .map_err(io::Error::other)?;
+            }
+            open_portable(&local, &location)?
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Session {
             root: local.clone(),
             database: local.join("library.db"),
@@ -236,7 +284,15 @@ pub fn initialize() -> io::Result<()> {
         .set(session)
         .map_err(|_| io::Error::other("Storage already initialized"))?;
     Library::open(&database_path())
-        .and_then(|library| library.seed_unmigrated_folder_states())
+        .and_then(|library| {
+            if SESSION
+                .get()
+                .is_some_and(|session| session.workspace.is_some())
+            {
+                library.reconnect_portable_folders(&library_dir())?;
+            }
+            library.seed_unmigrated_folder_states()
+        })
         .map_err(io::Error::other)?;
     Ok(())
 }
@@ -303,6 +359,13 @@ pub fn show_problem(message: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_drive_paths_display_without_verbatim_prefix() {
+        assert_eq!(
+            plain_windows_path(Path::new(r"\\?\I:\faderCraft")),
+            PathBuf::from(r"I:\faderCraft")
+        );
+    }
     #[test]
     fn asset_copy_rejects_a_destination_inside_itself() {
         let root = std::env::temp_dir().join(format!("fadercraft-copy-{}", std::process::id()));

@@ -12,10 +12,13 @@ pub mod folder_state;
 mod history;
 mod import;
 pub mod lookup;
+mod memory_marks;
 mod metadata;
 mod organise;
+mod player_metadata;
 mod scan;
 mod tags;
+pub mod usb_export;
 mod watch;
 
 use std::collections::HashMap;
@@ -32,10 +35,12 @@ pub use flow::{
     MIN_CLIP_SPEED,
 };
 pub use import::{ImportSummary, ImportedPlaylist, discover_playlists, read_playlists};
+pub use memory_marks::MemoryMark;
 pub use organise::{
     DuplicateGroup, EnergyBand, Group, GroupCount, KeyFit, PlaylistFolder, Rule, SmartRules,
     Suggestion, TextField, TextOp,
 };
+pub use player_metadata::PlayerMetadata;
 pub use scan::{Artwork, ScanProgress, ScanSummary, TrackEdit, read_artwork, read_tagged_bpm};
 pub use tags::{
     AlignOptions, ApplySummary, BatchTagEdit, Cleanup, Placement, PlannedChange, TagBatch, TagField,
@@ -318,6 +323,17 @@ pub struct TrackQuery {
     pub keys: Vec<Camelot>,
     /// Only tracks in this automatic group.
     pub group: Option<Group>,
+}
+
+/// A database-backed browser page. `limit` is capped by the caller; the
+/// library never needs to materialize the complete result to produce it.
+#[derive(Clone, Debug)]
+pub struct TrackWindow {
+    pub offset: usize,
+    pub limit: usize,
+    pub sort_column: &'static str,
+    pub descending: bool,
+    pub locator_prefix: Option<String>,
 }
 
 /// One connection to the library database. Open one per thread; they share
@@ -1064,21 +1080,47 @@ impl Library {
         })?;
         let mut playlists: Vec<(Playlist, Option<String>)> =
             playlists.collect::<rusqlite::Result<_>>()?;
-        let mut everything: Option<Vec<Track>> = None;
-        for (playlist, rules) in &mut playlists {
-            let Some(rules) = rules.as_deref().and_then(SmartRules::from_json) else {
-                continue;
-            };
-            if everything.is_none() {
-                everything = Some(self.tracks(&TrackQuery::default())?);
-            }
+        let smart: Vec<(usize, SmartRules)> = playlists
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, rules))| {
+                rules
+                    .as_deref()
+                    .and_then(SmartRules::from_json)
+                    .map(|rules| (index, rules))
+            })
+            .collect();
+        if !smart.is_empty() {
             let now = organise::now();
-            playlist.track_count = everything
-                .iter()
-                .flatten()
-                .filter(|track| rules.matches(track, now))
-                .count();
-            playlist.rules = Some(rules);
+            let mut offset = 0;
+            loop {
+                let chunk = self.tracks_window(
+                    &TrackQuery::default(),
+                    None,
+                    None,
+                    &TrackWindow {
+                        offset,
+                        limit: 256,
+                        sort_column: "artist",
+                        descending: false,
+                        locator_prefix: None,
+                    },
+                )?;
+                let len = chunk.len();
+                for (index, rules) in &smart {
+                    playlists[*index].0.track_count += chunk
+                        .iter()
+                        .filter(|track| rules.matches(track, now))
+                        .count();
+                }
+                if len < 256 {
+                    break;
+                }
+                offset += len;
+            }
+            for (index, rules) in smart {
+                playlists[index].0.rules = Some(rules);
+            }
         }
         Ok(playlists
             .into_iter()
@@ -1304,6 +1346,44 @@ impl Library {
         Ok(sources.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Reconnect folder sources when a portable library and its music are
+    /// moved together to a different drive. IDs and relative track locators
+    /// remain unchanged, so playlists and crates retain their memberships.
+    pub fn reconnect_portable_folders(&self, library_folder: &Path) -> Result<usize> {
+        let Some(parent) = library_folder.parent() else {
+            return Ok(0);
+        };
+        let mut changed = 0;
+        for source in self.sources()? {
+            if source.kind != SourceKind::Folder || Path::new(&source.location).is_dir() {
+                continue;
+            }
+            let Some(name) = Path::new(&source.location).file_name() else {
+                continue;
+            };
+            let candidate = parent.join(name);
+            // Only a folder carrying its own faderCraft metadata is safe to
+            // reconnect automatically; a same-named unrelated folder is not.
+            if !candidate
+                .join(folder_state::DIRECTORY)
+                .join(folder_state::DATABASE)
+                .is_file()
+            {
+                continue;
+            }
+            let candidate = canonical(&candidate)?;
+            let location = candidate.to_string_lossy();
+            if self.conn.execute(
+                "UPDATE OR IGNORE sources SET location=?2 WHERE id=?1",
+                params![source.id, location.as_ref()],
+            )? == 1
+            {
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
     /// Subfolders containing scanned tracks, including their parent folders.
     pub fn source_subfolders(&self) -> Result<Vec<(i64, PathBuf)>> {
         let mut statement = self.conn.prepare(
@@ -1336,6 +1416,41 @@ impl Library {
     /// Lists tracks, ordered by artist and then title, or in playlist order
     /// when the query names a playlist.
     pub fn tracks(&self, query: &TrackQuery) -> Result<Vec<Track>> {
+        self.tracks_inner(query, None, None, None)
+    }
+
+    /// Browse only tracks credited to one artist, using the database index/filter.
+    pub fn tracks_for_artist(&self, artist: &str, query: &TrackQuery) -> Result<Vec<Track>> {
+        self.tracks_inner(query, Some(artist), None, None)
+    }
+
+    /// Tracks on one release by an artist. Empty album tags form an unknown release.
+    pub fn tracks_for_artist_release(
+        &self,
+        artist: &str,
+        album: &str,
+        query: &TrackQuery,
+    ) -> Result<Vec<Track>> {
+        self.tracks_inner(query, Some(artist), Some(album), None)
+    }
+
+    pub fn tracks_window(
+        &self,
+        query: &TrackQuery,
+        artist: Option<&str>,
+        album: Option<&str>,
+        window: &TrackWindow,
+    ) -> Result<Vec<Track>> {
+        self.tracks_inner(query, artist, album, Some(window))
+    }
+
+    fn tracks_inner(
+        &self,
+        query: &TrackQuery,
+        artist: Option<&str>,
+        album: Option<&str>,
+        window: Option<&TrackWindow>,
+    ) -> Result<Vec<Track>> {
         // A smart playlist is the library, filtered by its rules.
         if let Some(playlist) = query.playlist
             && let Some(rules) = self.playlist_rules(playlist)?
@@ -1345,9 +1460,80 @@ impl Library {
                 ..query.clone()
             };
             let now = organise::now();
-            let mut tracks = self.tracks(&all)?;
+            if let Some(window) = window {
+                let mut matches = Vec::with_capacity(window.limit);
+                let mut skipped = 0usize;
+                let mut offset = 0usize;
+                loop {
+                    let chunk = self.tracks_inner(
+                        &all,
+                        artist,
+                        album,
+                        Some(&TrackWindow {
+                            offset,
+                            limit: 256,
+                            ..window.clone()
+                        }),
+                    )?;
+                    let len = chunk.len();
+                    for track in chunk.into_iter().filter(|track| rules.matches(track, now)) {
+                        if skipped < window.offset {
+                            skipped += 1;
+                        } else {
+                            matches.push(track);
+                            if matches.len() == window.limit {
+                                return Ok(matches);
+                            }
+                        }
+                    }
+                    if len < 256 {
+                        return Ok(matches);
+                    }
+                    offset += len;
+                }
+            }
+            let mut tracks = self.tracks_inner(&all, artist, album, None)?;
             tracks.retain(|track| rules.matches(track, now));
             return Ok(tracks);
+        }
+        if let Some(window) = window
+            && !query.keys.is_empty()
+        {
+            let mut all = query.clone();
+            all.keys.clear();
+            let mut matches = Vec::with_capacity(window.limit);
+            let mut skipped = 0usize;
+            let mut offset = 0usize;
+            loop {
+                let chunk = self.tracks_inner(
+                    &all,
+                    artist,
+                    album,
+                    Some(&TrackWindow {
+                        offset,
+                        limit: 256,
+                        ..window.clone()
+                    }),
+                )?;
+                let len = chunk.len();
+                for track in chunk
+                    .into_iter()
+                    .filter(|track| track.camelot.is_some_and(|key| query.keys.contains(&key)))
+                {
+                    if skipped < window.offset {
+                        skipped += 1;
+                    } else {
+                        matches.push(track);
+                        if matches.len() == window.limit {
+                            return Ok(matches);
+                        }
+                    }
+                }
+                if len < 256 {
+                    return Ok(matches);
+                }
+                offset += len;
+            }
         }
         let mut sql = format!(
             "SELECT t.id, t.source_id, s.location, t.locator, t.title, t.artist, t.album,
@@ -1372,6 +1558,20 @@ impl Library {
             query.id.into(),
             query.crate_id.into(),
         ];
+        if let Some(artist) = artist {
+            values.push(artist.to_string().into());
+            sql.push_str(" AND TRIM(t.artist) = TRIM(?5) COLLATE NOCASE");
+        }
+        if let Some(album) = album {
+            values.push(album.to_string().into());
+            let n = values.len();
+            sql.push_str(&format!(" AND TRIM(t.album) = TRIM(?{n}) COLLATE NOCASE"));
+        }
+        if let Some(prefix) = window.and_then(|window| window.locator_prefix.as_deref()) {
+            values.push(prefix.to_string().into());
+            let n = values.len();
+            sql.push_str(&format!(" AND SUBSTR(t.locator, 1, LENGTH(?{n})) = ?{n}"));
+        }
         for word in query.search.split_whitespace() {
             let escaped = word
                 .replace('\\', "\\\\")
@@ -1392,11 +1592,42 @@ impl Library {
             sql.push_str(&condition);
             values.extend(value);
         }
-        sql.push_str(if query.playlist.is_some() {
-            " ORDER BY pt.position"
-        } else {
-            " ORDER BY t.artist COLLATE NOCASE, t.title COLLATE NOCASE"
-        });
+        let ordered =
+            window
+                .map(|window| window.sort_column)
+                .unwrap_or(if query.playlist.is_some() {
+                    "playlist"
+                } else {
+                    "artist"
+                });
+        let order = match ordered {
+            "playlist" => "pt.position".to_string(),
+            "title" => "t.title COLLATE NOCASE".to_string(),
+            "album" => "t.album COLLATE NOCASE".to_string(),
+            "genre" => "t.genre COLLATE NOCASE".to_string(),
+            "bpm" => shown_bpm_sql(),
+            "key" => shown_key_sql(),
+            "energy" => "t.energy".to_string(),
+            "year" => "t.year".to_string(),
+            "time" => "t.duration".to_string(),
+            "source" => "s.name COLLATE NOCASE".to_string(),
+            _ => "t.artist COLLATE NOCASE".to_string(),
+        };
+        sql.push_str(&format!(
+            " ORDER BY {order} {} , t.title COLLATE NOCASE, t.id",
+            if window.is_some_and(|w| w.descending) {
+                "DESC"
+            } else {
+                "ASC"
+            }
+        ));
+        if let Some(window) = window {
+            values.push((window.limit as i64).into());
+            let limit = values.len();
+            values.push((window.offset as i64).into());
+            let offset = values.len();
+            sql.push_str(&format!(" LIMIT ?{limit} OFFSET ?{offset}"));
+        }
 
         let mut statement = self.conn.prepare(&sql)?;
         let tracks = statement.query_map(rusqlite::params_from_iter(values), |row| {
@@ -1435,6 +1666,34 @@ impl Library {
             tracks.retain(|track| track.camelot.is_some_and(|key| query.keys.contains(&key)));
         }
         Ok(tracks)
+    }
+
+    /// Distinct track artists for a browser, with counts, without loading every track.
+    pub fn artists(&self) -> Result<Vec<(String, usize)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT TRIM(artist), COUNT(*) FROM tracks
+             WHERE TRIM(artist) <> ''
+             GROUP BY TRIM(artist) COLLATE NOCASE
+             ORDER BY TRIM(artist) COLLATE NOCASE",
+        )?;
+        let artists = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+        })?;
+        Ok(artists.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Releases credited to an artist, including tracks without an album tag.
+    pub fn artist_releases(&self, artist: &str) -> Result<Vec<(String, usize)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT TRIM(album), COUNT(*) FROM tracks
+             WHERE TRIM(artist) = TRIM(?1) COLLATE NOCASE
+             GROUP BY TRIM(album) COLLATE NOCASE
+             ORDER BY TRIM(album) COLLATE NOCASE",
+        )?;
+        let releases = statement.query_map([artist], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+        })?;
+        Ok(releases.collect::<rusqlite::Result<_>>()?)
     }
 
     /// How many tracks the library has in each key.

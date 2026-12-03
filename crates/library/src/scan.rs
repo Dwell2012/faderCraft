@@ -686,8 +686,97 @@ fn read_tags(path: &Path) -> Tags {
     if tags.title.is_empty() {
         tags.title = path
             .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
+            .map(|stem| filename_title(path, &stem.to_string_lossy()).to_string())
             .unwrap_or_default();
     }
     tags
+}
+
+/// Use the filename when tags are missing, without treating an album track
+/// index as part of the song title. Keep numeric song names such as 19-2000.
+fn filename_title<'a>(path: &Path, stem: &'a str) -> &'a str {
+    let mut trimmed = stem.trim();
+    if let Some(artist) = path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        && trimmed
+            .get(..artist.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(artist))
+        && let Some(rest) = trimmed
+            .get(artist.len()..)
+            .and_then(|rest| rest.strip_prefix(" - "))
+    {
+        trimmed = rest.trim();
+    }
+    let digit_count = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_count == 0 || digit_count > 2 {
+        return trimmed;
+    }
+    let (number, rest) = trimmed.split_at(digit_count);
+    let Ok(index) = number.parse::<u8>() else {
+        return trimmed;
+    };
+    if index == 0 || index > 99 {
+        return trimmed;
+    }
+    let rest = rest.trim_start();
+    if index > 40 && !(rest.starts_with("- ") || rest.starts_with(". ")) {
+        return trimmed;
+    }
+    let candidate = if let Some(rest) = rest.strip_prefix("- ") {
+        rest
+    } else if let Some(rest) = rest.strip_prefix(". ") {
+        rest
+    } else if let Some(rest) = rest.strip_prefix('_') {
+        rest.trim_start()
+    } else if number.starts_with('0') {
+        rest
+    } else {
+        return trimmed;
+    };
+    let candidate = candidate.trim();
+    if candidate.is_empty() || candidate.starts_with(|c: char| c.is_ascii_digit()) {
+        trimmed
+    } else {
+        candidate
+    }
+}
+
+#[cfg(test)]
+mod filename_title_tests {
+    use super::filename_title;
+    use std::path::Path;
+
+    #[test]
+    fn removes_album_indices_only() {
+        assert_eq!(
+            filename_title(
+                Path::new("03.mp3"),
+                "03 - The Adventures Of Robinson Crusoe"
+            ),
+            "The Adventures Of Robinson Crusoe"
+        );
+        assert_eq!(
+            filename_title(Path::new("05.mp3"), "05 Perfect Weapon"),
+            "Perfect Weapon"
+        );
+        assert_eq!(filename_title(Path::new("19.mp3"), "19-2000"), "19-2000");
+        assert_eq!(
+            filename_title(Path::new("54.mp3"), "54-46 That's My Number"),
+            "54-46 That's My Number"
+        );
+        assert_eq!(
+            filename_title(Path::new("43.mp3"), "43 - Justin Bieber - Love Yourself"),
+            "Justin Bieber - Love Yourself"
+        );
+        assert_eq!(
+            filename_title(
+                Path::new(r"I:\Music\Artists\EOD\EODS1\EOD - 01 ASPECT.wav"),
+                "EOD - 01 ASPECT"
+            ),
+            "ASPECT"
+        );
+    }
 }

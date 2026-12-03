@@ -609,17 +609,24 @@ impl Profile {
                 let compiled =
                     Program::compile(program).map_err(|error| format!("{}: {error}", m.id))?;
                 if compiled.uses_relative_target()
-                    || matches!(
-                        m.source,
-                        Source::Cc { .. } | Source::Cc14 { .. } | Source::PitchBend { .. }
-                    ) && (!compiled.is_parameter() || release.is_some())
+                    || matches!(m.source, Source::Cc14 { .. } | Source::PitchBend { .. })
+                        && (!compiled.is_parameter() || release.is_some())
+                    || matches!(m.source, Source::Cc { .. })
+                        && !(compiled.is_parameter()
+                            || matches!(compiled, Program::DoAction { .. }))
+                    || matches!(m.source, Source::Cc { .. })
+                        && compiled.is_parameter()
+                        && release.is_some()
                 {
                     return Err(format!("{}: invalid script source or target", m.id));
                 }
                 if let Some(release) = release {
                     let release = Program::compile(release)
                         .map_err(|error| format!("{} release: {error}", m.id))?;
-                    if release.uses_relative_target() || !matches!(m.source, Source::Note { .. }) {
+                    if release.uses_relative_target()
+                        || !matches!(m.source, Source::Note { .. } | Source::Cc { .. })
+                        || !matches!(compiled, Program::DoAction { .. })
+                    {
                         return Err(format!("{}: invalid script release", m.id));
                     }
                 }
@@ -1553,6 +1560,17 @@ impl Bridge {
                             Some(*press)
                         }
                         Source::Note { .. } => None,
+                        Source::Cc { .. }
+                            if matches!(press, Program::DoAction { .. }) && rising =>
+                        {
+                            Some(*press)
+                        }
+                        Source::Cc { .. }
+                            if matches!(press, Program::DoAction { .. }) && falling =>
+                        {
+                            *release
+                        }
+                        Source::Cc { .. } if matches!(press, Program::DoAction { .. }) => None,
                         Source::Cc { .. } | Source::Cc14 { .. } | Source::PitchBend { .. } => {
                             Some(*press)
                         }

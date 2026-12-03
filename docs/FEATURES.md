@@ -199,6 +199,7 @@ the committed scope of the custom build.
       scrubbing; click or drag the overview to seek. Release restores the
       previous playback state; holding the main waveform still stops its audio.
 - [x] Waveform generation (overview and detail)
+- [x] Deck waveforms are generated in memory during decode and discarded on unload; library analysis and stem preparation do not save waveform files
 - [x] Analysis cache stored alongside the library database
 - [x] Tempo range limits (minimum and maximum BPM) and precision setting
 - [x] Option to keep an existing tempo or key instead of overwriting it
@@ -266,6 +267,8 @@ Feature set modelled on Mixed In Key 10.
       track hot cues, cue appearance, saved loops, preparation, manual beat-grid
       anchors, current-set played flags and lifetime play counts using relative
       paths and stable tokens. Manual section cues and notes also live there.
+      Explicit player memory cues/loops, rating, track colour and custom My Tags
+      now live there too.
       Existing global JSON is migrated on load and retained as a backup;
       user notes UI and remaining track overrides still need folder-local
       integration. Playlists stay in the main library.
@@ -341,7 +344,14 @@ Feature set modelled on Mixed In Key 10.
 - [~] Export rekordbox XML (one playlist at a time, with BPM and key; no
       cue points or beat grids)
 - [x] Export M3U playlists
-- [ ] Export to USB for Pioneer players
+- [~] Export to USB for Pioneer players (shared audio staging and ordered
+      playlist/cue/grid manifest; a test stick produced through the MIT-licensed
+      Bake'n Deck exporter was verified on an OPUS QUAD with a playlist and hot
+      cues. Native Device Library, OneLibrary and ANLZ writers and app export UI
+      still needed. The XML bridge carries explicit memory cues/loops, saved
+      loops, hot-cue labels/colours, rating, track colour, comments and play
+      count; generated My Tags and browse settings have passed a dry run but
+      still need hardware verification. Cached-only artwork remains pending.)
 - [~] Import VirtualDJ playlists (`.vdjfolder` and `.m3u`; written from the
       documented format, not yet tried on a real VirtualDJ folder)
 - [x] Import M3U playlists
@@ -555,6 +565,9 @@ release; Shift-clicking Hot Cues retains its existing delete behavior.
       profile-owned Scratch LEDs implemented; other feedback pending. See CONTROLLERS.md.]
 - [ ] djcraft mapping format: declarative file plus optional plugin script
 - [ ] Built-in mappings for common DDJ controllers
+- [~] OPUS-QUAD starter fcScript profile covers four-deck transport, tempo,
+      hot cues, mixer, browser and Beat FX controls. Hardware verification and
+      OPUS-specific controls remain; see OPUS-QUAD-MAPPING.md.
 - [~] MIDI Learn [Rust API and JSON profile import/export, Shift conditions,
       state-aware toggles, absolute/relative controls and fader soft takeover;
       graphical editor/Learn UI pending. Numark starter needs hardware validation.]

@@ -13,6 +13,8 @@ pub enum TrackJsonField {
     HotCues,
     CueAppearance,
     SavedLoops,
+    MemoryMarks,
+    PlayerMetadata,
     Preparation,
 }
 impl TrackJsonField {
@@ -21,6 +23,8 @@ impl TrackJsonField {
             Self::HotCues => "hot_cues",
             Self::CueAppearance => "cue_appearance",
             Self::SavedLoops => "saved_loops",
+            Self::MemoryMarks => "memory_marks",
+            Self::PlayerMetadata => "player_metadata",
             Self::Preparation => "preparation",
         }
     }
@@ -36,7 +40,7 @@ impl FolderState {
         let conn = Connection::open(dir.join(DATABASE))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 3 {
+        if version > 5 {
             return Err(Error::Library(format!(
                 "Folder metadata needs a newer faderCraft version ({version})"
             )));
@@ -50,6 +54,7 @@ impl FolderState {
                 hot_cues TEXT,
                 cue_appearance TEXT,
                 saved_loops TEXT,
+                memory_marks TEXT,
                 preparation TEXT,
                 manual_cues TEXT,
                 notes TEXT NOT NULL DEFAULT '',
@@ -59,7 +64,7 @@ impl FolderState {
                 played_in_set INTEGER NOT NULL DEFAULT 0,
                 last_played INTEGER
             );
-            PRAGMA user_version = 3;
+            PRAGMA user_version = 4;
             COMMIT;",
             )?;
         }
@@ -72,6 +77,18 @@ impl FolderState {
         if version == 1 || version == 2 {
             conn.execute_batch("BEGIN; ALTER TABLE track_state ADD COLUMN played_in_set INTEGER NOT NULL DEFAULT 0;
                 PRAGMA user_version = 3; COMMIT;")?;
+        }
+        if (1..=3).contains(&version) {
+            conn.execute_batch(
+                "BEGIN; ALTER TABLE track_state ADD COLUMN memory_marks TEXT;
+                PRAGMA user_version = 4; COMMIT;",
+            )?;
+        }
+        if version <= 4 {
+            conn.execute_batch(
+                "BEGIN; ALTER TABLE track_state ADD COLUMN player_metadata TEXT;
+                PRAGMA user_version = 5; COMMIT;",
+            )?;
         }
         Ok(Self { conn })
     }
@@ -115,6 +132,50 @@ impl FolderState {
 }
 
 impl Library {
+    /// Read one portable per-track JSON field without creating or changing the
+    /// folder database. USB exporters use this for hot cues and saved loops.
+    pub fn folder_track_json(&self, id: i64, field: TrackJsonField) -> Result<Option<String>> {
+        let row: Option<(String, String)> = self.conn.query_row(
+            "SELECT s.location,t.locator FROM tracks t JOIN sources s ON s.id=t.source_id WHERE t.id=?1 AND s.kind='folder'",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        let Some((root, locator)) = row else {
+            return Ok(None);
+        };
+        let db = Path::new(&root).join(DIRECTORY).join(DATABASE);
+        if !db.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if matches!(
+            field,
+            TrackJsonField::MemoryMarks | TrackJsonField::PlayerMetadata
+        ) {
+            let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if version
+                < if field == TrackJsonField::MemoryMarks {
+                    4
+                } else {
+                    5
+                }
+            {
+                return Ok(None);
+            }
+        }
+        let json = conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM track_state WHERE locator=?1",
+                    field.column()
+                ),
+                [locator],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(json)
+    }
     pub fn seed_unmigrated_folder_states(&self) -> Result<usize> {
         let mut created = 0;
         for source in self.sources()? {
@@ -341,6 +402,50 @@ impl Library {
         Ok(paths)
     }
 
+    /// Read played flags only for the tracks currently visible in the browser.
+    pub fn played_paths_for(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<std::collections::HashSet<PathBuf>> {
+        let mut played = std::collections::HashSet::new();
+        let set = self.current_set()?;
+        let mut history = self
+            .conn
+            .prepare("SELECT EXISTS(SELECT 1 FROM play_history WHERE set_id=?1 AND path=?2)")?;
+        for path in paths {
+            let exists: bool =
+                history.query_row(rusqlite::params![set, path.to_string_lossy()], |r| r.get(0))?;
+            if exists {
+                played.insert(path.clone());
+            }
+        }
+        for source in self.sources()? {
+            if source.kind != SourceKind::Folder {
+                continue;
+            }
+            let root = Path::new(&source.location);
+            if !root.join(DIRECTORY).join(DATABASE).is_file() {
+                continue;
+            }
+            let state = FolderState::open(root)?;
+            let mut statement = state
+                .conn
+                .prepare("SELECT played_in_set FROM track_state WHERE locator=?1")?;
+            for path in paths {
+                let Ok(locator) = path.strip_prefix(root) else {
+                    continue;
+                };
+                let flag: Option<i64> = statement
+                    .query_row([locator.to_string_lossy().as_ref()], |r| r.get(0))
+                    .optional()?;
+                if flag == Some(1) {
+                    played.insert(path.clone());
+                }
+            }
+        }
+        Ok(played)
+    }
+
     pub fn clear_folder_played_flags(&self) -> Result<()> {
         for source in self.sources()? {
             if source.kind != SourceKind::Folder {
@@ -459,6 +564,105 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrades_existing_portable_track_metadata() {
+        let root =
+            std::env::temp_dir().join(format!("fadercraft-folder-upgrade-{}", std::process::id()));
+        let db_dir = root.join(DIRECTORY);
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db = db_dir.join(DATABASE);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE track_state(locator TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE,
+            hot_cues TEXT, cue_appearance TEXT, saved_loops TEXT, preparation TEXT,
+            manual_cues TEXT, notes TEXT NOT NULL DEFAULT '', beat_grid_first REAL,
+            beat_grid_downbeat INTEGER, play_count INTEGER NOT NULL DEFAULT 0,
+            played_in_set INTEGER NOT NULL DEFAULT 0, last_played INTEGER);
+            PRAGMA user_version=3;",
+        )
+        .unwrap();
+        drop(conn);
+        let state = FolderState::open(&root).unwrap();
+        let version: i64 = state
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 5);
+        state.conn.execute("INSERT INTO track_state(locator, token, memory_marks, player_metadata) VALUES ('a.mp3','a','[]','{}')", []).unwrap();
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn portable_drive_reconnect_keeps_collection_track_ids() {
+        let base = std::env::temp_dir().join(format!(
+            "fadercraft-portable-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let old = base.join("old-drive");
+        let music = old.join("Music");
+        let library_folder = old.join("faderCraft");
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::create_dir_all(&library_folder).unwrap();
+        let track = music.join("song.mp3");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/silence.mp3"),
+            &track,
+        )
+        .unwrap();
+        let mut library = Library::open(&base.join("working.db")).unwrap();
+        let source = library.add_folder(&music).unwrap();
+        library.scan(source.id, |_| {}).unwrap();
+        let track_id = library.track_at(&track).unwrap().unwrap();
+        let playlist = library.create_playlist("Portable set").unwrap();
+        library
+            .add_to_playlist(playlist.id, &[track_id, track_id])
+            .unwrap();
+        let krate = library.create_crate("Portable crate", None).unwrap();
+        library.add_to_crate(krate.id, &[track_id]).unwrap();
+        library
+            .snapshot(&library_folder.join("library.snapshot.db"))
+            .unwrap();
+        drop(library);
+
+        let new = base.join("new-drive");
+        std::fs::rename(&old, &new).unwrap();
+        let reopened = Library::open(&new.join("faderCraft/library.snapshot.db")).unwrap();
+        assert_eq!(
+            reopened
+                .reconnect_portable_folders(&new.join("faderCraft"))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            reopened.track_at(&new.join("Music/song.mp3")).unwrap(),
+            Some(track_id)
+        );
+        let playlist_entries: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id=?1 AND track_id=?2",
+                params![playlist.id, track_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(playlist_entries, 2);
+        let crate_entries: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM crate_tracks WHERE crate_id=?1 AND track_id=?2",
+                params![krate.id, track_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(crate_entries, 1);
+        drop(reopened);
+        std::fs::remove_dir_all(base).unwrap();
+    }
     #[test]
     fn added_folder_carries_track_edits_to_another_library() {
         let base = std::env::temp_dir().join(format!(

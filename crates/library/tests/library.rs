@@ -4,7 +4,7 @@ use djcraft_library::{
     AlignOptions, BatchTagEdit, Camelot, Cleanup, ClipPlacement, CuePoint, EnergyBand,
     FolderWatcher, Group, ImportSummary, KeepTagged, KeyFit, KeyResult, Library, Placement, Rule,
     ScanSummary, SmartRules, SourceKind, TagField, TempoResult, TextField, TextOp, TrackEdit,
-    TrackQuery, discover_playlists, read_artwork, read_playlists,
+    TrackQuery, TrackWindow, discover_playlists, read_artwork, read_playlists,
 };
 use lofty::config::WriteOptions;
 use lofty::tag::{Accessor, ItemKey, Tag, TagExt, TagType};
@@ -87,6 +87,95 @@ fn titles(library: &Library, search: &str) -> Vec<String> {
         .into_iter()
         .map(|t| t.title)
         .collect()
+}
+
+#[test]
+fn browser_windows_preserve_order_and_limit_rows() {
+    let music = TempDir::new("browser-windows");
+    for n in 0..11 {
+        write_tagged(
+            &music.0.join(format!("{n:02}.wav")),
+            &format!("Song {n:02}"),
+            "Artist",
+            "",
+            "120",
+            "8A",
+        );
+    }
+    let mut library = Library::open_in_memory().unwrap();
+    let source = library.add_folder(&music.0).unwrap();
+    library.scan(source.id, |_| {}).unwrap();
+    let query = TrackQuery::default();
+    let mut ids = Vec::new();
+    for offset in [0, 4, 8] {
+        let page = library
+            .tracks_window(
+                &query,
+                None,
+                None,
+                &TrackWindow {
+                    offset,
+                    limit: 4,
+                    sort_column: "title",
+                    descending: false,
+                    locator_prefix: None,
+                },
+            )
+            .unwrap();
+        assert!(page.len() <= 4);
+        ids.extend(page.into_iter().map(|track| track.id));
+    }
+    assert_eq!(ids.len(), 11);
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 11);
+}
+
+#[test]
+fn artist_browser_groups_names_case_insensitively_and_filters_releases() {
+    let music = TempDir::new("artist-browser");
+    write_tagged(
+        &music.0.join("one.wav"),
+        "One",
+        "The Artist",
+        "",
+        "120",
+        "1A",
+    );
+    write_tagged(
+        &music.0.join("two.wav"),
+        "Two",
+        "the artist",
+        "",
+        "120",
+        "1A",
+    );
+    write_tagged(
+        &music.0.join("three.wav"),
+        "Three",
+        "Another",
+        "",
+        "120",
+        "1A",
+    );
+    let mut library = Library::open_in_memory().unwrap();
+    let source = library.add_folder(&music.0).unwrap();
+    library.scan(source.id, |_| {}).unwrap();
+    assert_eq!(
+        library.artists().unwrap(),
+        [("Another".into(), 1), ("The Artist".into(), 2)]
+    );
+    assert_eq!(
+        library.artist_releases("THE ARTIST").unwrap(),
+        [("".into(), 2)]
+    );
+    assert_eq!(
+        library
+            .tracks_for_artist_release("The Artist", "", &TrackQuery::default())
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]

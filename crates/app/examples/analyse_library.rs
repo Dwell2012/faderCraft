@@ -15,12 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let progress = analysis::Progress::default();
     println!("Analysing pending tracks in {}", root.display());
-    analysis::analyse_pending(
-        &root.join("library.db"),
-        &root.join("waveforms"),
-        range,
-        &progress,
-    )?;
+    analysis::analyse_pending(&root.join("library.db"), range, &progress)?;
     println!(
         "Analysis completed: {} tracks",
         progress.done.load(std::sync::atomic::Ordering::Relaxed)
