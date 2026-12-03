@@ -373,9 +373,10 @@ fn scripts_run_from_offline_note_and_cc_mappings() {
 fn invalid_script_profile_fails_before_hardware_connection() {
     for (source, program) in [
         (
-            Source::Cc {
+            Source::Cc14 {
                 channel: 0,
-                number: 1,
+                msb: 1,
+                lsb: 2,
             },
             "do_action(\"deck_a\", \"play\")",
         ),
