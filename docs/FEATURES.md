@@ -61,7 +61,8 @@
 - [~] DDJ-GRV6 jog platter, rim and touch inputs share one wheel state per deck.
       Play, Cue, headphone Cue, Load, Slip, Vinyl, Quantize and hot-cue lamps use
       documented MIDI output. Jog-ring animation follows playback position at
-      33⅓ rpm at unity tempo. [Physical sensitivity and lamp checks pending.]
+      33⅓ rpm at unity tempo and holds the track's current phase when paused.
+      [Physical sensitivity and lamp checks pending.]
 
 - [x] DDJ-GRV6 Sound Color FX knobs control the four deck CFX amounts via
       14-bit MIDI. The ON/OFF button and lamp control global CFX bypass

@@ -1116,12 +1116,13 @@ impl Bridge {
         {
             // AlphaTheta's MIDI list specifies BF 00–03 with values up to 0x48.
             // One turn takes 1.8 source seconds (33⅓ rpm at normal speed).
+            // Use the source position even while paused so the ring holds its phase.
             for deck in 0..djcraft_protocol::DECKS {
                 let position = state
                     .decks
                     .get(deck)
-                    .filter(|s| s.track.is_some() && (s.playing || s.scratching))
-                    .map_or(0, |s| {
+                    .filter(|s| s.track.is_some())
+                    .map_or(1, |s| {
                         let phase = (s.position_seconds / 1.8).rem_euclid(1.);
                         1 + ((phase * 72.) as u8).min(71)
                     });

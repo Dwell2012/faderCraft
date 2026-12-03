@@ -103,7 +103,7 @@ fn grv6_jog_sources_share_deck_state_and_lamps_follow_session() {
     state.decks[deck].position_seconds = 0.;
     let lights = bridge.state_feedback("DDJ-GRV6", &state, 0, &[]);
     assert!(lights.contains(&[0xbf, 2, 1]));
-    assert!(lights.contains(&[0xbf, 0, 0]));
+    assert!(lights.contains(&[0xbf, 0, 1]));
     state.decks[deck].position_seconds = 0.9;
     assert!(
         bridge
@@ -111,11 +111,23 @@ fn grv6_jog_sources_share_deck_state_and_lamps_follow_session() {
             .contains(&[0xbf, 2, 37])
     );
     state.decks[deck].playing = false;
-    assert!(
-        bridge
-            .state_feedback("DDJ-GRV6", &state, 0, &[])
-            .contains(&[0xbf, 2, 0])
-    );
+    for elapsed in [100, 500, 1000] {
+        assert!(
+            bridge
+                .state_feedback("DDJ-GRV6", &state, elapsed, &[])
+                .contains(&[0xbf, 2, 37])
+        );
+    }
+    state.decks[deck].scratching = true;
+    for (position, segment) in [(0.45, 19), (1.35, 55)] {
+        state.decks[deck].position_seconds = position;
+        assert!(
+            bridge
+                .state_feedback("DDJ-GRV6", &state, 0, &[])
+                .contains(&[0xbf, 2, segment])
+        );
+    }
+    state.decks[deck].scratching = false;
     state.decks[deck].playing = true;
     state.decks[deck].position_seconds = 10.;
     let now = std::time::Instant::now();
