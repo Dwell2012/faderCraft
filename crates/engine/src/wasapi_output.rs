@@ -127,7 +127,10 @@ pub(crate) fn open(name: Option<&str>, frames: u32) -> Result<Engine, EngineErro
         worker: Some(worker),
     };
     let (rate, description) = ready_rx.recv().map_err(failure)?.map_err(failure)?;
-    let (mut engine, mixer) = Engine::headless(rate);
+    let (mut engine, mut mixer) = Engine::headless(rate);
+    let (flow_engine, flow_mixer) = Engine::headless(rate);
+    mixer.attach_flow_bus(flow_mixer);
+    engine.flow_engine = Some(Box::new(flow_engine));
     mixer_tx.send(mixer).map_err(failure)?;
     started_rx.recv().map_err(failure)?.map_err(failure)?;
     engine.output_description = description;

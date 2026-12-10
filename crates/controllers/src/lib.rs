@@ -35,6 +35,9 @@ pub enum HostCommand {
     Sync {
         deck: u8,
     },
+    MatchTempo {
+        deck: u8,
+    },
     Cue {
         deck: u8,
         pressed: bool,
@@ -125,6 +128,7 @@ fn script_host_command(deck: u8, action: djcraft_protocol::HostAction) -> Option
         HostAction::LoopButton { button } => Some(HostCommand::LoopButton { deck, button }),
         HostAction::Cue { pressed } => Some(HostCommand::Cue { deck, pressed }),
         HostAction::Sync => Some(HostCommand::Sync { deck }),
+        HostAction::MatchTempo => Some(HostCommand::MatchTempo { deck }),
         HostAction::SelectDeck => Some(HostCommand::SelectDeck { deck }),
         HostAction::ReleaseDeckSelect => Some(HostCommand::ReleaseDeckSelect { deck }),
         HostAction::SetSyncMaster => Some(HostCommand::SetSyncMaster { deck }),
@@ -147,6 +151,7 @@ impl HostCommand {
             | Self::BrowserZoom { .. } => 0,
             Self::LoadSelected { deck } => deck,
             Self::Sync { deck }
+            | Self::MatchTempo { deck }
             | Self::Cue { deck, .. }
             | Self::SelectDeck { deck }
             | Self::ReleaseDeckSelect { deck }

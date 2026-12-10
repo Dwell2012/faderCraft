@@ -97,6 +97,7 @@ impl Param {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonAction {
+    Reset,
     Play,
     Pause,
     TogglePlay,
@@ -177,6 +178,19 @@ pub enum Program {
         target: Target,
         param: Param,
         value: Value,
+    },
+    SetEffect {
+        target: Target,
+        slot: u8,
+        effect: crate::EffectState,
+    },
+    /// Flow-only shared BPM ramp. Input is an absolute BPM target.
+    FlowTempo {
+        decks: u8,
+    },
+    /// Internal Flow automation sample. The input is a deck playback ratio.
+    SetTempoRatio {
+        target: Target,
     },
     DoAction {
         target: Target,
@@ -265,6 +279,78 @@ fn args<'a>(source: &'a str, name: &str, count: usize) -> Result<Vec<&'a str>, &
 impl Program {
     pub fn compile(source: &str) -> Result<Self, &'static str> {
         let source = source.trim();
+        if let Some(body) = source
+            .strip_prefix("ramp_tempo([")
+            .and_then(|body| body.strip_suffix(")"))
+        {
+            let (decks, value) = body
+                .split_once("],")
+                .ok_or("expected deck array and $value")?;
+            if value.trim() != "$value" {
+                return Err("ramp_tempo requires $value");
+            }
+            let mut mask = 0u8;
+            for name in decks.split(',').map(str::trim) {
+                let Target::Deck(deck) = deck_id(quoted(name)?)? else {
+                    return Err("ramp_tempo requires explicit decks");
+                };
+                if mask & (1 << deck) != 0 {
+                    return Err("duplicate ramp_tempo deck");
+                }
+                mask |= 1 << deck;
+            }
+            if mask == 0 {
+                return Err("ramp_tempo needs at least one deck");
+            }
+            return Ok(Self::FlowTempo { decks: mask });
+        }
+        if source.starts_with("set_effect(") {
+            let parts = args(source, "set_effect", 8)?;
+            let target = deck_id(quoted(parts[0])?)?;
+            if matches!(target, Target::Mixer | Target::Browser) {
+                return Err("effect requires a deck target");
+            }
+            let slot: u8 = parts[1].parse().map_err(|_| "invalid effect slot")?;
+            if usize::from(slot) >= crate::EFFECT_SLOTS {
+                return Err("effect slot is out of range");
+            }
+            let kind = parse_beat_fx_kind(quoted(parts[2])?)?.ok_or("effect kind is required")?;
+            let enabled = match parts[3] {
+                "0" => false,
+                "1" => true,
+                _ => return Err("effect enabled must be 0 or 1"),
+            };
+            let number = |part: &str| -> Result<f32, &'static str> {
+                let value: f32 = part.parse().map_err(|_| "invalid effect value")?;
+                if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                    return Err("effect value must be between 0 and 1");
+                }
+                Ok(value)
+            };
+            let amount = number(parts[4])?;
+            let parameter = number(parts[5])?;
+            let feedback = number(parts[6])?;
+            if feedback > 0.9 {
+                return Err("effect feedback must be at most 0.9");
+            }
+            let beats: f32 = parts[7].parse().map_err(|_| "invalid effect beats")?;
+            if !beats.is_finite() || !(0.125..=32.).contains(&beats) {
+                return Err("effect beats must be between 0.125 and 32");
+            }
+            return Ok(Self::SetEffect {
+                target,
+                slot,
+                effect: crate::EffectState {
+                    kind,
+                    enabled,
+                    amount,
+                    parameter,
+                    feedback,
+                    beats,
+                    ..crate::EffectState::default()
+                },
+            });
+        }
         if source.starts_with("set_param(") {
             let parts = args(source, "set_param", 3)?;
             let target = deck_id(quoted(parts[0])?)?;
@@ -321,6 +407,8 @@ impl Program {
                 "cue_press" => ButtonAction::Host(crate::HostAction::Cue { pressed: true }),
                 "cue_release" => ButtonAction::Host(crate::HostAction::Cue { pressed: false }),
                 "sync" => ButtonAction::Host(crate::HostAction::Sync),
+                "match_tempo" => ButtonAction::Host(crate::HostAction::MatchTempo),
+                "reset" => ButtonAction::Reset,
                 "select_deck" => ButtonAction::Host(crate::HostAction::SelectDeck),
                 "release_deck_select" => ButtonAction::Host(crate::HostAction::ReleaseDeckSelect),
                 "set_sync_master" => ButtonAction::Host(crate::HostAction::SetSyncMaster),
@@ -608,9 +696,12 @@ impl Program {
         match self {
             Self::SetParam { param, .. } => param.domain(),
             Self::LegacyEq { .. }
+            | Self::SetEffect { .. }
             | Self::DoAction { .. }
             | Self::SetCurve { .. }
-            | Self::SetRouting { .. } => ParamDomain::Unipolar,
+            | Self::SetRouting { .. }
+            | Self::SetTempoRatio { .. } => ParamDomain::Unipolar,
+            Self::FlowTempo { .. } => ParamDomain::Bipolar,
         }
     }
 
@@ -621,6 +712,9 @@ impl Program {
         context: InvocationContext<'_>,
         input: f32,
     ) -> Result<Vec<Dispatch>, &'static str> {
+        if matches!(self, Self::FlowTempo { .. }) {
+            return Err("ramp_tempo is only available in Flow");
+        }
         if context.visible_decks == 0 || context.visible_decks > DECKS {
             return Err("invalid visible deck count");
         }
@@ -646,6 +740,26 @@ impl Program {
                 )?]);
             }
         };
+        if let Self::SetEffect { effect, .. } = self {
+            let mut commands = Vec::with_capacity(decks.len() * 2);
+            for deck in decks {
+                commands.push(Dispatch {
+                    source: context.source,
+                    action: Action::Deck {
+                        deck,
+                        action: DeckAction::SetEffectBeats {
+                            beats: effect.beats,
+                        },
+                    },
+                });
+                commands.push(self.with_deck(deck).run_with_state(
+                    context.source,
+                    input,
+                    context.state,
+                )?);
+            }
+            return Ok(commands);
+        }
         decks
             .into_iter()
             .map(|deck| {
@@ -659,8 +773,12 @@ impl Program {
         match self {
             Self::LegacyEq { target, .. }
             | Self::SetParam { target, .. }
+            | Self::SetEffect { target, .. }
             | Self::DoAction { target, .. } => target,
-            Self::SetCurve { .. } | Self::SetRouting { .. } => Target::Mixer,
+            Self::SetTempoRatio { target } => target,
+            Self::SetCurve { .. } | Self::SetRouting { .. } | Self::FlowTempo { .. } => {
+                Target::Mixer
+            }
         }
     }
 
@@ -673,8 +791,14 @@ impl Program {
                 param,
                 value,
             },
+            Self::SetEffect { slot, effect, .. } => Self::SetEffect {
+                target,
+                slot,
+                effect,
+            },
             Self::DoAction { action, .. } => Self::DoAction { target, action },
-            Self::SetCurve { .. } | Self::SetRouting { .. } => self,
+            Self::SetTempoRatio { .. } => Self::SetTempoRatio { target },
+            Self::SetCurve { .. } | Self::SetRouting { .. } | Self::FlowTempo { .. } => self,
         }
     }
 
@@ -688,6 +812,25 @@ impl Program {
         input: f32,
         state: Option<&SessionState>,
     ) -> Result<Dispatch, &'static str> {
+        if matches!(self, Self::FlowTempo { .. }) {
+            return Err("ramp_tempo is only available in Flow");
+        }
+        if let Self::SetTempoRatio {
+            target: Target::Deck(deck),
+        } = self
+        {
+            let ratio = f64::from(input);
+            if !ratio.is_finite() || !(0.5..=2.0).contains(&ratio) {
+                return Err("Flow tempo ratio is outside the supported range");
+            }
+            return Ok(Dispatch {
+                source,
+                action: Action::Deck {
+                    deck,
+                    action: DeckAction::SetTempo { ratio },
+                },
+            });
+        }
         if let Self::SetCurve { curve } = self {
             return Ok(Dispatch {
                 source,
@@ -733,6 +876,15 @@ impl Program {
                 return Err("relative target requires invocation context");
             }
         };
+        if let Self::SetEffect { slot, effect, .. } = self {
+            return Ok(Dispatch {
+                source,
+                action: Action::Deck {
+                    deck,
+                    action: DeckAction::SetEffect { slot, effect },
+                },
+            });
+        }
         if let Self::DoAction { action, .. } = self {
             let mixer_action = match action {
                 ButtonAction::ToggleMasterCue => Some(MixerAction::ToggleMasterCue),
@@ -1025,6 +1177,7 @@ impl Program {
             }
             Self::DoAction { action, .. } => {
                 let action = match action {
+                    ButtonAction::Reset => DeckAction::Reset,
                     ButtonAction::Play => DeckAction::Play,
                     ButtonAction::Pause => DeckAction::Pause,
                     ButtonAction::Unload => DeckAction::Unload,
@@ -1186,7 +1339,13 @@ impl Program {
                 };
                 action
             }
-            Self::SetCurve { .. } | Self::SetRouting { .. } => unreachable!("handled above"),
+            Self::SetCurve { .. }
+            | Self::SetRouting { .. }
+            | Self::SetEffect { .. }
+            | Self::FlowTempo { .. }
+            | Self::SetTempoRatio { .. } => {
+                unreachable!("handled above")
+            }
         };
         Ok(Dispatch {
             source,
@@ -1213,6 +1372,22 @@ impl Param {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn flow_tempo_sample_dispatches_through_fcscript() {
+        use super::*;
+        let program = Program::SetTempoRatio {
+            target: Target::Deck(1),
+        };
+        let dispatch = program.run(ControlSource::Custom, 1.125).unwrap();
+        assert_eq!(
+            dispatch.action,
+            Action::Deck {
+                deck: 1,
+                action: DeckAction::SetTempo { ratio: 1.125 },
+            }
+        );
+    }
+
     #[test]
     fn loop_roll_and_slicer_pad_actions_dispatch_through_fcscript() {
         use super::*;
@@ -1712,5 +1887,90 @@ mod tests {
         assert!(active.run_in(missing, 0.0).is_err());
         assert!(inactive.run_in(missing, 0.0).is_err());
         assert!(active.run(ControlSource::Skin, 0.0).is_err());
+    }
+
+    #[test]
+    fn explicit_effect_settings_dispatch_to_the_selected_deck() {
+        let program =
+            Program::compile("set_effect(\"active\", 2, \"echo\", 1, 0.7, 0.5, 0.45, 0.75)")
+                .unwrap();
+        let context = InvocationContext {
+            source: ControlSource::Custom,
+            state: None,
+            active_deck: Some(1),
+            visible_decks: 2,
+        };
+        let dispatch = program.run_in(context, 0.).unwrap();
+        assert!(matches!(
+            dispatch[0].action,
+            Action::Deck {
+                deck: 1,
+                action: DeckAction::SetEffectBeats { beats: 0.75 }
+            }
+        ));
+        assert!(matches!(
+            dispatch[1].action,
+            Action::Deck {
+                deck: 1,
+                action: DeckAction::SetEffect { slot: 2, effect }
+            } if effect.kind == crate::EffectKind::Echo
+                && effect.enabled
+                && effect.amount == 0.7
+                && effect.beats == 0.75
+        ));
+        let off = Program::compile("set_effect(\"deck_a\", 2, \"echo\", 0, 0.7, 0.5, 0.45, 0.75)")
+            .unwrap();
+        assert!(matches!(
+            off.run(ControlSource::Custom, 0.).unwrap().action,
+            Action::Deck {
+                action: DeckAction::SetEffect { effect, .. },
+                ..
+            } if !effect.enabled
+        ));
+        assert!(
+            Program::compile("set_effect(\"active\", 6, \"echo\", 1, 0.7, 0.5, 0.45, 0.75)")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn match_tempo_is_a_host_action_on_the_selected_deck() {
+        let command = Program::compile("do_action(\"deck_b\", \"match_tempo\")").unwrap();
+        assert_eq!(
+            command.run(ControlSource::Custom, 0.).unwrap().action,
+            Action::Host {
+                deck: 1,
+                action: crate::HostAction::MatchTempo,
+            }
+        );
+    }
+
+    #[test]
+    fn reset_is_a_deck_action() {
+        let command = Program::compile("do_action(\"deck_b\", \"reset\")").unwrap();
+        assert_eq!(
+            command.run(ControlSource::Custom, 0.).unwrap().action,
+            Action::Deck {
+                deck: 1,
+                action: DeckAction::Reset,
+            }
+        );
+        assert!(Program::compile("do_action(\"mixer\", \"reset\")").is_err());
+    }
+
+    #[test]
+    fn flow_tempo_ramp_parses_explicit_deck_array() {
+        assert_eq!(
+            Program::compile("ramp_tempo([\"A\", \"deck_b\"], $value)").unwrap(),
+            Program::FlowTempo { decks: 0b0011 }
+        );
+        assert!(Program::compile("ramp_tempo([\"A\", \"A\"], $value)").is_err());
+        assert!(Program::compile("ramp_tempo([\"active\"], $value)").is_err());
+        assert!(Program::compile("ramp_tempo([\"A\"], 0.1)").is_err());
+        assert!(
+            Program::FlowTempo { decks: 1 }
+                .run(ControlSource::Custom, 0.1)
+                .is_err()
+        );
     }
 }

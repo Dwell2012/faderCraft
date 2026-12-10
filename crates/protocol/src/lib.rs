@@ -98,6 +98,7 @@ pub enum HostAction {
         pressed: bool,
     },
     Sync,
+    MatchTempo,
     SelectDeck,
     ReleaseDeckSelect,
     SetSyncMaster,
@@ -619,6 +620,8 @@ pub enum DeckAction {
     SetVolume {
         level: f32,
     },
+    /// Silence the deck, centre its EQ controls, and disable its effects.
+    Reset,
     SetEqMode {
         mode: EqMode,
     },
@@ -669,6 +672,10 @@ pub enum MixerAction {
         action: SamplerAction,
     },
     SetSamplerGain {
+        level: f32,
+    },
+    /// Gain of the private F1–F4 Flow bus before it joins the master.
+    SetFlowGain {
         level: f32,
     },
     SetMonitor {

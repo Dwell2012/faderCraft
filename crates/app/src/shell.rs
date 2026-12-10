@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use djcraft_engine::{DECKS, Engine, MAX_TEMPO, MIN_TEMPO, Track};
-use djcraft_library::TempoResult;
+use djcraft_library::{Flow, Library, TempoResult};
 use djcraft_protocol::{Action, CrossfaderCurve, DeckAction, DeckState, EqMode, MixerAction, Role};
 #[path = "automix_controls.rs"]
 mod automix_controls;
@@ -13,6 +13,8 @@ mod automix_controls;
 mod deck_header;
 #[path = "effect_controls.rs"]
 mod effect_controls;
+#[path = "flow_controls.rs"]
+mod flow_controls;
 #[path = "loop_controls.rs"]
 mod loop_controls;
 #[path = "mixer_controls.rs"]
@@ -39,6 +41,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::flow_runtime::{FlowCommand, FlowRuntime};
 use crate::library_view::{DeckMetadata, DraggedTrack, LibraryEvent, LibraryView};
 use crate::settings::{Settings, StartTab, data_dir};
 use crate::settings_view::{SettingsEvent, SettingsView};
@@ -180,6 +183,19 @@ fn select_sync_master(
     })
 }
 
+fn matched_tempo_ratio(local_bpm: f64, master_bpm: f64, master_ratio: f64) -> Option<f64> {
+    if !local_bpm.is_finite()
+        || local_bpm <= 0.
+        || !master_bpm.is_finite()
+        || master_bpm <= 0.
+        || !master_ratio.is_finite()
+    {
+        return None;
+    }
+    let ratio = master_bpm * master_ratio / local_bpm;
+    (MIN_TEMPO..=MAX_TEMPO).contains(&ratio).then_some(ratio)
+}
+
 fn camelot_tonic(key: djcraft_library::Camelot) -> i32 {
     let relative = (i32::from(key.number) - 8).rem_euclid(12) * 7 % 12;
     (relative - if key.major { 0 } else { 3 }).rem_euclid(12)
@@ -238,6 +254,7 @@ impl HistoryTracker {
 pub enum Tab {
     Library,
     Live,
+    Flow,
     Radio,
 }
 
@@ -267,6 +284,12 @@ pub struct Shell {
     pitch_knob_start: Option<(f32, f64)>,
     pitch_areas: [Rc<Cell<Bounds<Pixels>>>; DECKS],
     automix: djcraft_protocol::AutomixState,
+    flow_run: Option<FlowRuntime>,
+    flow_run_id: Option<i64>,
+    flow_editor_preview: Option<i64>,
+    flow_preview_redraw: Instant,
+    flow_choices: Vec<Flow>,
+    flow_notice: String,
     saved_queue: Vec<djcraft_protocol::QueueTrack>,
     automix_notice: String,
     tab: Tab,
@@ -523,6 +546,28 @@ impl Shell {
             view.set_watching(settings.watch_folders);
         });
         cx.subscribe(&library, |this, _, event: &LibraryEvent, cx| match event {
+            LibraryEvent::PerformFlow(id) => this.start_flow(*id, cx),
+            LibraryEvent::PreviewFlow { id, seconds } => {
+                this.start_flow_at(*id, *seconds, true, cx)
+            }
+            LibraryEvent::StopFlowPreview => {
+                if this.flow_editor_preview.is_some() {
+                    this.stop_flow(cx);
+                }
+            }
+            LibraryEvent::SetFlowGain(level) => {
+                if let Some(engine) = &mut this.engine {
+                    let _ = engine.apply(
+                        Role::Host,
+                        Action::Mixer {
+                            action: MixerAction::SetFlowGain { level: *level },
+                        },
+                    );
+                }
+            }
+            LibraryEvent::FlowAutomationChanged { id, lanes } => {
+                this.update_flow_automation(*id, lanes.clone(), cx);
+            }
             LibraryEvent::FolderStateLoaded => {
                 let root = data_dir();
                 this.pad_cues = crate::pad_store::load(&root);
@@ -557,6 +602,28 @@ impl Shell {
         .detach();
         let browser = cx.new(|cx| LibraryView::new(true, false, window, cx));
         cx.subscribe(&browser, |this, _, event: &LibraryEvent, cx| match event {
+            LibraryEvent::PerformFlow(id) => this.start_flow(*id, cx),
+            LibraryEvent::PreviewFlow { id, seconds } => {
+                this.start_flow_at(*id, *seconds, true, cx)
+            }
+            LibraryEvent::StopFlowPreview => {
+                if this.flow_editor_preview.is_some() {
+                    this.stop_flow(cx);
+                }
+            }
+            LibraryEvent::SetFlowGain(level) => {
+                if let Some(engine) = &mut this.engine {
+                    let _ = engine.apply(
+                        Role::Host,
+                        Action::Mixer {
+                            action: MixerAction::SetFlowGain { level: *level },
+                        },
+                    );
+                }
+            }
+            LibraryEvent::FlowAutomationChanged { id, lanes } => {
+                this.update_flow_automation(*id, lanes.clone(), cx);
+            }
             LibraryEvent::FolderStateLoaded => {}
             LibraryEvent::NewSet => {
                 this.play_history = Default::default();
@@ -594,6 +661,12 @@ impl Shell {
         let mut shell = Self {
             stems_starting: false,
             automix: Default::default(),
+            flow_run: None,
+            flow_run_id: None,
+            flow_editor_preview: None,
+            flow_preview_redraw: Instant::now(),
+            flow_choices: Vec::new(),
+            flow_notice: String::new(),
             saved_queue: Vec::new(),
             automix_notice: String::new(),
             // Tracks named on the command line go to the decks, so show them.
@@ -754,8 +827,15 @@ impl Shell {
         // Queue progression must not depend on animation frames or a visible window.
         cx.spawn(async move |this, cx| {
             loop {
+                let active_flow = this
+                    .update(cx, |this, _| this.flow_run.is_some())
+                    .unwrap_or(false);
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(50))
+                    .timer(std::time::Duration::from_millis(if active_flow {
+                        16
+                    } else {
+                        50
+                    }))
                     .await;
                 if this
                     .update(cx, |this, cx| {
@@ -777,6 +857,7 @@ impl Shell {
                         this.ensure_loudness(cx);
                         this.persist_performance_settings();
                         this.persist_automix();
+                        this.tick_flow(cx);
                         // A command's immediate repaint can precede audio-thread
                         // acknowledgement. Bootstrap animation from authoritative
                         // state even when that first frame still saw a stopped deck.
@@ -903,9 +984,12 @@ impl Shell {
         match tab {
             Tab::Library => self.library.update(cx, |view, cx| view.refresh(cx)),
             Tab::Live => self.browser.update(cx, |view, cx| view.refresh(cx)),
+            Tab::Flow => self
+                .library
+                .update(cx, |view, cx| view.refresh_flow_editor(cx)),
             Tab::Radio => {}
         }
-        if tab != Tab::Library {
+        if !matches!(tab, Tab::Library | Tab::Flow) {
             self.library.update(cx, |view, cx| view.pause_players(cx));
         }
         cx.notify();
@@ -1133,10 +1217,9 @@ impl Shell {
         if let (Some(grid), Some(reference)) = (self.grids[deck], self.grids[other]) {
             let local = &state.decks[deck];
             let master = &state.decks[other];
-            let ratio = reference.bpm * master.tempo / grid.bpm;
-            if !(MIN_TEMPO..=MAX_TEMPO).contains(&ratio) {
+            let Some(ratio) = matched_tempo_ratio(grid.bpm, reference.bpm, master.tempo) else {
                 return;
-            }
+            };
             let offset_seconds = if local.playing && master.playing {
                 nearest_beat_offset(
                     local.position_seconds,
@@ -1154,6 +1237,26 @@ impl Shell {
                     offset_seconds,
                 },
             );
+            cx.notify();
+        }
+    }
+
+    fn match_tempo(&mut self, deck: usize, cx: &mut Context<Self>) {
+        let Some(other) = self.sync_reference(deck) else {
+            return;
+        };
+        let (Some(local), Some(reference)) = (self.grids[deck], self.grids[other]) else {
+            return;
+        };
+        let Some(master_tempo) = self
+            .engine
+            .as_mut()
+            .and_then(|engine| engine.state().decks.get(other).map(|deck| deck.tempo))
+        else {
+            return;
+        };
+        if let Some(ratio) = matched_tempo_ratio(local.bpm, reference.bpm, master_tempo) {
+            self.send(deck, DeckAction::SetTempo { ratio });
             cx.notify();
         }
     }
@@ -1861,6 +1964,7 @@ impl Shell {
             let partner = (deck ^ 2) as u8;
             let mirrored = match command {
                 HostCommand::Sync { .. } => Some(HostCommand::Sync { deck: partner }),
+                HostCommand::MatchTempo { .. } => Some(HostCommand::MatchTempo { deck: partner }),
                 HostCommand::Cue { pressed, .. } => Some(HostCommand::Cue {
                     deck: partner,
                     pressed,
@@ -2058,6 +2162,7 @@ impl Shell {
             }
             HostCommand::ReleasePerformancePad { .. } => self.release_pad(deck),
             HostCommand::Sync { .. } => self.toggle_sync(deck, cx),
+            HostCommand::MatchTempo { .. } => self.match_tempo(deck, cx),
             HostCommand::Cue { pressed: true, .. } => self.begin_cue_preview(deck, cx),
             HostCommand::Cue { pressed: false, .. } => {
                 self.end_deck_cue_preview(deck, cx);
@@ -2206,6 +2311,13 @@ impl Shell {
                             "performance",
                             IconName::Disc3,
                             "Perform",
+                            cx,
+                        ))
+                        .child(self.tab_button(
+                            Tab::Flow,
+                            "flow-tab",
+                            IconName::Workflow,
+                            "Flow",
                             cx,
                         ))
                         .child(self.tab_button(
@@ -2919,6 +3031,7 @@ impl Shell {
             .p(px(4.));
         match self.tab {
             Tab::Library => body.child(self.library.clone()),
+            Tab::Flow => body.children(self.library.read(cx).flow_editor()),
             Tab::Live => body.child(
                 div()
                     .id("performance-scroll")
@@ -3330,7 +3443,7 @@ impl Render for Shell {
                 || deck.loading
                 || deck.track.as_ref().is_some_and(|t| !t.fully_loaded)
         };
-        if self.tempo_returns.iter().any(Option::is_some)
+        let animate = self.tempo_returns.iter().any(Option::is_some)
             || self.wheel_scrub.is_some()
             || decks.iter().any(moving)
             || self.pending_seeks.iter().any(Option::is_some)
@@ -3345,8 +3458,8 @@ impl Render for Shell {
                 .mixer_last_change
                 .iter()
                 .flatten()
-                .any(|at| at.elapsed().as_secs_f32() < 2.)
-        {
+                .any(|at| at.elapsed().as_secs_f32() < 2.);
+        if animate && !(self.flow_editor_preview.is_some() && self.tab == Tab::Flow) {
             window.request_animation_frame();
         }
         if std::mem::take(&mut self.focus_loaded_deck) && self.settings_view.is_none() {
@@ -3527,6 +3640,13 @@ impl Render for Shell {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn match_tempo_uses_master_effective_bpm_without_phase_change() {
+        use super::matched_tempo_ratio;
+        assert_eq!(matched_tempo_ratio(125., 120., 1.05), Some(1.008));
+        assert_eq!(matched_tempo_ratio(0., 120., 1.), None);
+        assert_eq!(matched_tempo_ratio(80., 180., 1.), None);
+    }
     #[test]
     fn sync_elects_one_master_when_deck_two_joins_deck_three() {
         use super::{SyncPlayback, select_sync_master};

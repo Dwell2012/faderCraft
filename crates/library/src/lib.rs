@@ -8,6 +8,7 @@ pub mod artwork;
 mod camelot;
 mod export;
 mod flow;
+mod flow_automation;
 pub mod folder_state;
 mod history;
 mod import;
@@ -31,9 +32,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 pub use camelot::Camelot;
 pub use flow::{
-    ClipPlacement, FLOW_LANES, Flow, FlowClip, MAX_CLIP_SPEED, MAX_KEY_SHIFT, MIN_CLIP_SECONDS,
-    MIN_CLIP_SPEED,
+    ClipPlacement, FLOW_LANES, Flow, FlowClip, FlowScript, FlowTempoMap, FlowTempoPoint,
+    MAX_CLIP_SPEED, MAX_KEY_SHIFT, MIN_CLIP_SECONDS, MIN_CLIP_SPEED, MIN_SLICE_SECONDS,
+    snap_flow_start,
 };
+pub use flow_automation::{FlowAutomationLane, FlowAutomationPoint};
 pub use import::{ImportSummary, ImportedPlaylist, discover_playlists, read_playlists};
 pub use memory_marks::MemoryMark;
 pub use organise::{
@@ -50,7 +53,7 @@ pub use watch::FolderWatcher;
 pub use history::PlayHistoryEntry;
 pub use metadata::SavedLookup;
 
-const SCHEMA_VERSION: i64 = 26;
+const SCHEMA_VERSION: i64 = 31;
 
 /// A measured tempo is shown only when the analysis was at least this sure
 /// of it. Below that (mixes with several tempos, music with no clear beat)
@@ -741,6 +744,104 @@ impl Library {
                 PRAGMA user_version=26;
                 COMMIT;",
             )?;
+        }
+        if version < 27 {
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE flow_scripts (
+                     id INTEGER PRIMARY KEY,
+                     flow_id INTEGER NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+                     clip_id INTEGER NOT NULL REFERENCES flow_clips(id) ON DELETE CASCADE,
+                     beat_offset REAL NOT NULL,
+                     duration_beats REAL NOT NULL,
+                     program TEXT NOT NULL,
+                     from_value REAL NOT NULL,
+                     to_value REAL NOT NULL
+                 );
+                 CREATE INDEX flow_scripts_order ON flow_scripts(flow_id, clip_id, beat_offset, id);
+                 PRAGMA user_version=27;
+                 COMMIT;",
+            )?;
+        }
+        if version < 28 {
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE flows ADD COLUMN tempo_bpm REAL NOT NULL DEFAULT 120.0;
+                 ALTER TABLE flow_clips ADD COLUMN tempo_override INTEGER NOT NULL DEFAULT 0;
+                 UPDATE flows SET tempo_bpm = COALESCE((
+                     SELECT CASE
+                         WHEN t.bpm_manual = 1 AND t.bpm BETWEEN 40 AND 300 THEN t.bpm
+                         WHEN t.tempo_bpm BETWEEN 40 AND 300 THEN t.tempo_bpm
+                         WHEN t.bpm BETWEEN 40 AND 300 THEN t.bpm
+                         ELSE NULL END
+                     FROM flow_clips c JOIN tracks t ON t.id = c.track_id
+                     WHERE c.flow_id = flows.id ORDER BY c.start, c.id LIMIT 1
+                 ), 120.0);
+                 UPDATE flow_clips SET tempo_override = 1 WHERE ABS(speed - 1.0) > 0.000001;
+                 PRAGMA user_version=28;
+                 COMMIT;",
+            )?;
+        }
+        if version < 29 {
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE flow_tempo_points (
+                     id INTEGER PRIMARY KEY,
+                     flow_id INTEGER NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+                     beat REAL NOT NULL,
+                     bpm REAL NOT NULL,
+                     handle_beat REAL,
+                     handle_bpm REAL,
+                     UNIQUE(flow_id, beat)
+                 );
+                 INSERT INTO flow_tempo_points(flow_id, beat, bpm)
+                     SELECT id, 0.0, tempo_bpm FROM flows;
+                 PRAGMA user_version=29;
+                 COMMIT;",
+            )?;
+        }
+        if version < 30 {
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS flow_automation_lanes (
+                     id INTEGER PRIMARY KEY,
+                     flow_id INTEGER NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+                     deck INTEGER NOT NULL CHECK(deck BETWEEN 0 AND 3),
+                     parameter TEXT NOT NULL,
+                     slot INTEGER NOT NULL DEFAULT 0,
+                     effect_json TEXT NOT NULL DEFAULT '',
+                     UNIQUE(flow_id, deck, parameter, slot)
+                 );
+                 CREATE TABLE IF NOT EXISTS flow_automation_points (
+                     id INTEGER PRIMARY KEY,
+                     lane_id INTEGER NOT NULL REFERENCES flow_automation_lanes(id) ON DELETE CASCADE,
+                     beat REAL NOT NULL CHECK(beat >= 0),
+                     value REAL NOT NULL CHECK(value >= -1 AND value <= 1),
+                     UNIQUE(lane_id, beat)
+                 );
+                 PRAGMA user_version=30;
+                 COMMIT;",
+            )?;
+        }
+        if version < 31 {
+            let mut columns = conn.prepare("PRAGMA table_info(flow_automation_points)")?;
+            let existing = columns
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+            drop(columns);
+            conn.execute_batch("BEGIN;")?;
+            for (name, definition) in [
+                ("step", "INTEGER NOT NULL DEFAULT 0"),
+                ("handle_beat", "REAL"),
+                ("handle_value", "REAL"),
+            ] {
+                if !existing.contains(name) {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE flow_automation_points ADD COLUMN {name} {definition};"
+                    ))?;
+                }
+            }
+            conn.execute_batch("PRAGMA user_version=31; COMMIT;")?;
         }
         Ok(Self { conn })
     }

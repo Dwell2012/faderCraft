@@ -121,12 +121,7 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 4] = [
-        Section::Library,
-        Section::Playlists,
-        Section::Flow,
-        Section::History,
-    ];
+    const ALL: [Section; 3] = [Section::Library, Section::Playlists, Section::History];
 
     fn icon_and_label(self) -> (IconName, &'static str) {
         match self {
@@ -313,6 +308,17 @@ fn controller_row(current: Option<usize>, len: usize, steps: i32) -> Option<usiz
 /// What the library asks the rest of the app to do.
 pub enum LibraryEvent {
     NewSet,
+    PerformFlow(i64),
+    PreviewFlow {
+        id: i64,
+        seconds: f64,
+    },
+    StopFlowPreview,
+    SetFlowGain(f32),
+    FlowAutomationChanged {
+        id: i64,
+        lanes: Vec<djcraft_library::FlowAutomationLane>,
+    },
     FolderStateLoaded,
     SeparateStems {
         path: PathBuf,
@@ -1075,6 +1081,16 @@ pub(super) struct DeckMetadata {
 }
 
 impl LibraryView {
+    pub fn flow_editor(&self) -> Option<Entity<crate::flow_view::FlowView>> {
+        self.flow.clone()
+    }
+
+    pub fn refresh_flow_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(flow) = &self.flow {
+            flow.update(cx, |view, cx| view.refresh(cx));
+        }
+    }
+
     pub fn set_stem_states(&mut self, states: HashMap<PathBuf, StemState>, cx: &mut Context<Self>) {
         self.table.update(cx, |table, cx| {
             if table.delegate().stem_states != states {
@@ -1222,6 +1238,35 @@ impl LibraryView {
             analysis_error: None,
             analysis: Arc::default(),
         };
+        if let Some(flow) = &view.flow {
+            cx.subscribe(
+                flow,
+                |_, _, event: &crate::flow_view::FlowEvent, cx| match event {
+                    crate::flow_view::FlowEvent::Perform(id) => {
+                        cx.emit(LibraryEvent::PerformFlow(*id))
+                    }
+                    crate::flow_view::FlowEvent::Preview { id, seconds } => {
+                        cx.emit(LibraryEvent::PreviewFlow {
+                            id: *id,
+                            seconds: *seconds,
+                        });
+                    }
+                    crate::flow_view::FlowEvent::StopPreview => {
+                        cx.emit(LibraryEvent::StopFlowPreview)
+                    }
+                    crate::flow_view::FlowEvent::Gain(level) => {
+                        cx.emit(LibraryEvent::SetFlowGain(*level))
+                    }
+                    crate::flow_view::FlowEvent::AutomationChanged { id, lanes } => {
+                        cx.emit(LibraryEvent::FlowAutomationChanged {
+                            id: *id,
+                            lanes: lanes.clone(),
+                        })
+                    }
+                },
+            )
+            .detach();
+        }
         if !compact && let Some(settings) = cx.try_global::<crate::settings::Settings>().cloned() {
             view.tempo_range = settings.tempo_range();
             // The database holds this too, for every connection to see.
@@ -1246,7 +1291,11 @@ impl LibraryView {
         if !sources.is_empty() {
             view.scan_added_folders(sources, window, cx);
         }
-        view.analyse(cx);
+        // The startup folder scan owns the writer connection. Starting analysis
+        // at the same time makes both compete for SQLite and stalls browsing.
+        if view.running_scans == 0 {
+            view.analyse(cx);
+        }
         if !compact {
             view.poll_watcher(cx);
         }
@@ -3195,6 +3244,26 @@ impl LibraryView {
         }
     }
 
+    pub fn set_flow_preview(
+        &mut self,
+        id: i64,
+        seconds: f64,
+        playing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(flow) = &self.flow {
+            flow.update(cx, |flow, cx| {
+                flow.set_preview_state(id, seconds, playing, cx)
+            });
+        }
+    }
+
+    pub fn set_flow_preview_error(&mut self, error: String, cx: &mut Context<Self>) {
+        if let Some(flow) = &self.flow {
+            flow.update(cx, |flow, cx| flow.set_preview_error(error, cx));
+        }
+    }
+
     /// Re-reads the database, after another view may have changed it.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.reload(cx);
@@ -4289,7 +4358,10 @@ impl LibraryView {
                 loop {
                     cx.background_executor().timer(SCAN_REFRESH).await;
                     let scanning = this.update(cx, |this, cx| {
-                        this.reload(cx);
+                        // The scan writes incrementally, but rebuilding the
+                        // catalog every 400 ms blocks the UI for large libraries.
+                        // Its completion reloads the new tracks once.
+                        cx.notify();
                         this.running_scans > 0
                     });
                     if !scanning.unwrap_or(false) {
@@ -4421,7 +4493,7 @@ impl LibraryView {
                 loop {
                     cx.background_executor().timer(SCAN_REFRESH).await;
                     let scanning = this.update(cx, |this, cx| {
-                        this.reload(cx);
+                        cx.notify();
                         this.running_scans > 0
                     });
                     if !scanning.unwrap_or(false) {

@@ -305,8 +305,9 @@ fn metadata_migration_preserves_existing_tracks_and_empty_fields_do_not_erase_th
     let id = library.tracks(&TrackQuery::default()).unwrap()[0].id;
     drop(library);
     let raw = rusqlite::Connection::open(&db).unwrap();
-    raw.execute_batch("DROP TRIGGER tracks_assign_identity; DROP TABLE track_identities; DROP TABLE track_metadata;
-        DROP TABLE crate_tracks; DROP TABLE crates; DROP INDEX playlist_children; ALTER TABLE playlists DROP COLUMN parent_playlist_id; ALTER TABLE tracks DROP COLUMN tempo_first_beat_manual; ALTER TABLE tracks DROP COLUMN tempo_downbeat_manual; ALTER TABLE tracks DROP COLUMN key_modal; PRAGMA user_version=17;")
+    raw.execute_batch("DROP TABLE flow_tempo_points; ALTER TABLE flows DROP COLUMN tempo_bpm; ALTER TABLE flow_clips DROP COLUMN tempo_override;
+        DROP TRIGGER tracks_assign_identity; DROP TABLE track_identities; DROP TABLE track_metadata;
+        DROP TABLE flow_scripts; DROP TABLE crate_tracks; DROP TABLE crates; DROP INDEX playlist_children; ALTER TABLE playlists DROP COLUMN parent_playlist_id; ALTER TABLE tracks DROP COLUMN tempo_first_beat_manual; ALTER TABLE tracks DROP COLUMN tempo_downbeat_manual; ALTER TABLE tracks DROP COLUMN key_modal; PRAGMA user_version=17;")
         .unwrap();
     drop(raw);
     let mut library = Library::open(&db).unwrap();
@@ -631,7 +632,8 @@ fn version_19_playlists_migrate_and_sublists_persist() {
     drop(library);
     let old = rusqlite::Connection::open(&db).unwrap();
     old.execute_batch(
-        "DROP TABLE crate_tracks; DROP TABLE crates;
+        "DROP TABLE flow_tempo_points; ALTER TABLE flows DROP COLUMN tempo_bpm; ALTER TABLE flow_clips DROP COLUMN tempo_override;
+        DROP TABLE flow_scripts; DROP TABLE crate_tracks; DROP TABLE crates;
         DROP INDEX playlist_children;
         ALTER TABLE playlists DROP COLUMN parent_playlist_id;
         ALTER TABLE tracks DROP COLUMN tempo_first_beat_manual;
@@ -824,7 +826,7 @@ fn an_existing_library_gains_playlists_on_upgrade() {
     // Put the file back to how the first schema left it.
     let raw = rusqlite::Connection::open(&db).unwrap();
     raw.execute_batch(
-        "DROP TABLE crate_tracks; DROP TABLE crates;
+        "DROP TABLE flow_tempo_points; DROP TABLE flow_scripts; DROP TABLE crate_tracks; DROP TABLE crates;
          DROP TRIGGER tracks_assign_identity;
          DROP TABLE track_identities;
          DROP TABLE track_metadata;
@@ -2457,6 +2459,24 @@ fn flows_place_and_trim_clips_on_lanes() {
     library.store_tempo(first, 1, Some(grid)).unwrap();
 
     let flow = library.create_flow("Friday").unwrap();
+    assert_eq!(library.flow_tempo_points(flow.id).unwrap()[0].bpm, 120.);
+    let tempo_point = library.add_flow_tempo_point(flow.id, 8., 134.).unwrap();
+    library
+        .move_flow_tempo_point(tempo_point, 12., 136.)
+        .unwrap();
+    library
+        .set_flow_tempo_handle(
+            library.flow_tempo_points(flow.id).unwrap()[0].id,
+            Some((6., 142.)),
+        )
+        .unwrap();
+    let saved = library.flow_tempo_points(flow.id).unwrap();
+    assert_eq!(saved[0].handle, Some((6., 142.)));
+    assert_eq!(
+        (saved[1].beat, saved[1].bpm, saved[1].handle),
+        (12., 136., None)
+    );
+    library.remove_flow_tempo_point(tempo_point).unwrap();
     let one = library.add_clip(flow.id, first, 0, 0.0).unwrap();
     // The same track may be used more than once.
     let two = library.add_clip(flow.id, second, 1, 0.6).unwrap();
@@ -2517,6 +2537,15 @@ fn flows_place_and_trim_clips_on_lanes() {
 
     library.rename_flow(flow.id, "Saturday").unwrap();
     assert_eq!(library.flows().unwrap()[0].name, "Saturday");
+
+    // The Flow grid sets playback tempo and preserves musical start beats.
+    library.set_flow_tempo(flow.id, 130.0).unwrap();
+    assert_eq!(library.flows().unwrap()[0].tempo_bpm, 130.0);
+    let updated = library.flow_clips(flow.id).unwrap();
+    let first_clip = updated.iter().find(|clip| clip.id == one).unwrap();
+    assert!((first_clip.bpm().unwrap() - 130.0).abs() < 0.001);
+    let second_clip = updated.iter().find(|clip| clip.id == two).unwrap();
+    assert!((second_clip.start - 0.6 * 120.0 / 130.0).abs() < 0.00001);
 
     // A clip cannot be trimmed past the ends of its track.
     let placed = |library: &Library, placement| {
@@ -2589,6 +2618,108 @@ fn flows_place_and_trim_clips_on_lanes() {
     assert!(library.flow_clips(flow.id).unwrap().is_empty());
     library.delete_flow(flow.id).unwrap();
     assert!(library.flows().unwrap().is_empty());
+}
+
+#[test]
+fn slicing_flow_clip_preserves_audio_and_moves_scripts() {
+    let dir = TempDir::new("flow-slice");
+    write_wav_of(&dir.0.join("long.wav"), 10);
+    let mut library = Library::open_in_memory().unwrap();
+    let source = library.add_folder(&dir.0).unwrap();
+    library.scan(source.id, |_| {}).unwrap();
+    let track = library.tracks(&TrackQuery::default()).unwrap().remove(0).id;
+    library
+        .store_tempo(
+            track,
+            1,
+            Some(TempoResult {
+                bpm: 120.,
+                first_beat_seconds: 0.,
+                downbeat: 0,
+                confidence: 1.,
+            }),
+        )
+        .unwrap();
+    let flow = library.create_flow("Slice").unwrap();
+    let left = library.add_clip(flow.id, track, 0, 2.).unwrap();
+    let script = library
+        .add_flow_script(left, 12., 0., "do_action(\"active\", \"cue\")", 0., 1.)
+        .unwrap();
+    assert!(library.split_clip(left, 2.01).is_err());
+    let right = library.split_clip(left, 2.5).unwrap();
+    let clips = library.flow_clips(flow.id).unwrap();
+    assert_eq!(clips.len(), 2);
+    assert_eq!((clips[0].id, clips[1].id), (left, right));
+    assert!((clips[0].end() - clips[1].start).abs() < 0.000001);
+    assert!((clips[0].offset + clips[0].length - clips[1].offset).abs() < 0.000001);
+    assert!((clips[0].length + clips[1].length - 10.).abs() < 0.01);
+    assert_eq!(library.flow_scripts(flow.id).unwrap()[0].id, script);
+    assert_eq!(library.flow_scripts(flow.id).unwrap()[0].clip_id, right);
+}
+
+#[test]
+fn a_playlist_becomes_an_ordered_editable_flow_with_repeated_tracks() {
+    let dir = TempDir::new("playlist-flow");
+    write_wav_of(&dir.0.join("first.wav"), 10);
+    write_wav_of(&dir.0.join("second.wav"), 10);
+    let mut library = Library::open_in_memory().unwrap();
+    let source = library.add_folder(&dir.0).unwrap();
+    library.scan(source.id, |_| {}).unwrap();
+    let tracks = library.tracks(&TrackQuery::default()).unwrap();
+    let first = tracks.iter().find(|t| t.title == "first").unwrap().id;
+    let second = tracks.iter().find(|t| t.title == "second").unwrap().id;
+    let playlist = library.create_playlist("Friday").unwrap();
+    library
+        .add_to_playlist(playlist.id, &[second, first, second])
+        .unwrap();
+    let flow = library.create_flow_from_playlist(playlist.id).unwrap();
+    let clips = library.flow_clips(flow.id).unwrap();
+    assert_eq!(flow.name, "Friday");
+    assert_eq!(flow.clip_count, 3);
+    assert_eq!(
+        clips.iter().map(|clip| clip.track.id).collect::<Vec<_>>(),
+        vec![second, first, second]
+    );
+    assert_eq!(
+        clips.iter().map(|clip| clip.lane).collect::<Vec<_>>(),
+        vec![0, 1, 0]
+    );
+    assert!(clips[1].start < clips[0].end());
+    assert!(clips[2].start < clips[1].end());
+    let script = library
+        .add_flow_script(
+            clips[1].id,
+            4.,
+            8.,
+            "set_param(\"active\", \"volume\", $value)",
+            0.,
+            1.,
+        )
+        .unwrap();
+    let saved = library.flow_scripts(flow.id).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].clip_id, clips[1].id);
+    assert_eq!(saved[0].duration_beats, 8.);
+    assert_eq!(
+        saved[0].program,
+        "set_param(\"active\", \"volume\", $value)"
+    );
+    library.remove_flow_script(script).unwrap();
+    assert!(library.flow_scripts(flow.id).unwrap().is_empty());
+    let tempo = library
+        .add_flow_script(
+            clips[1].id,
+            156.,
+            32.,
+            "ramp_tempo([\"A\", \"B\"], $value)",
+            -1.,
+            137.,
+        )
+        .unwrap();
+    let saved = library.flow_scripts(flow.id).unwrap();
+    assert_eq!(saved[0].from_value, -1.);
+    assert_eq!(saved[0].to_value, 137.);
+    library.remove_flow_script(tempo).unwrap();
 }
 
 #[test]
@@ -2694,7 +2825,7 @@ fn modal_keys_migrate_persist_and_respect_manual_or_tagged_keys() {
     drop(library);
     // Build the previous schema, with an existing track and its tags.
     let old = rusqlite::Connection::open(&db).unwrap();
-    old.execute_batch("DROP TABLE crate_tracks; DROP TABLE crates; ALTER TABLE tracks DROP COLUMN tempo_first_beat_manual; ALTER TABLE tracks DROP COLUMN tempo_downbeat_manual; ALTER TABLE tracks DROP COLUMN key_modal; PRAGMA user_version=20;")
+    old.execute_batch("DROP TABLE flow_tempo_points; ALTER TABLE flows DROP COLUMN tempo_bpm; ALTER TABLE flow_clips DROP COLUMN tempo_override; DROP TABLE flow_scripts; DROP TABLE crate_tracks; DROP TABLE crates; ALTER TABLE tracks DROP COLUMN tempo_first_beat_manual; ALTER TABLE tracks DROP COLUMN tempo_downbeat_manual; ALTER TABLE tracks DROP COLUMN key_modal; PRAGMA user_version=20;")
         .unwrap();
     drop(old);
     let mut library = Library::open(&db).unwrap();

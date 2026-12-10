@@ -76,6 +76,9 @@ pub(crate) enum Command {
     SamplerGain {
         level: f32,
     },
+    FlowGain {
+        level: f32,
+    },
     MasterCue {
         enabled: bool,
     },
@@ -319,6 +322,7 @@ impl DeckShared {
 
 #[derive(Default)]
 pub(crate) struct Shared {
+    rendered_frames: AtomicU64,
     fade_done: AtomicU64,
     cross_position: AtomicU32,
     samples: [AtomicU32; 16],
@@ -327,6 +331,9 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    pub(crate) fn rendered_frames(&self) -> u64 {
+        self.rendered_frames.load(Ordering::Relaxed)
+    }
     pub(crate) fn fade_done(&self) -> u64 {
         self.fade_done.load(Ordering::Relaxed)
     }
@@ -1327,6 +1334,10 @@ mod rhythm_shift_tests {
 }
 
 pub struct Mixer {
+    flow_bus: Option<Box<Mixer>>,
+    flow_buffer: Box<[f32]>,
+    flow_gain: f32,
+    current_flow_gain: f32,
     preview: Option<Arc<Track>>,
     preview_frame: usize,
     rhythm_pack: Option<crate::rhythm_shift::Pack>,
@@ -1362,6 +1373,10 @@ pub struct Mixer {
 }
 
 impl Mixer {
+    pub(crate) fn attach_flow_bus(&mut self, mixer: Mixer) {
+        self.flow_bus = Some(Box::new(mixer));
+    }
+
     pub(crate) fn new(
         sample_rate: u32,
         commands: rtrb::Consumer<Command>,
@@ -1369,6 +1384,10 @@ impl Mixer {
         shared: Arc<Shared>,
     ) -> Self {
         Self {
+            flow_bus: None,
+            flow_buffer: vec![0.; BLOCK * CHANNELS].into_boxed_slice(),
+            flow_gain: 1.,
+            current_flow_gain: 1.,
             preview: None,
             preview_frame: 0,
             rhythm_pack: None,
@@ -2201,6 +2220,7 @@ impl Mixer {
             }
             Command::BoothGain { level } => self.booth_gain = level,
             Command::SamplerGain { level } => self.sampler_gain = level,
+            Command::FlowGain { level } => self.flow_gain = level,
             Command::Monitor { monitor } => self.monitor = monitor,
             Command::MasterCue { enabled } => self.master_cue_enabled = enabled,
         }
@@ -2464,6 +2484,21 @@ impl Mixer {
                 }
             }
             self.current_sampler_gain = self.sampler_gain;
+            if let Some(flow) = &mut self.flow_bus {
+                let buffer = &mut self.flow_buffer[..block.len()];
+                flow.render(buffer);
+                let step = (self.flow_gain - self.current_flow_gain) / frames as f32;
+                for (output, input) in block
+                    .chunks_exact_mut(CHANNELS)
+                    .zip(buffer.chunks_exact(CHANNELS))
+                {
+                    self.current_flow_gain += step;
+                    for channel in 0..CHANNELS {
+                        output[channel] += input[channel] * self.current_flow_gain;
+                    }
+                }
+                self.current_flow_gain = self.flow_gain;
+            }
             if beat_fx_target == Some(BeatFxTarget::Master) {
                 for frame in block.chunks_exact_mut(CHANNELS) {
                     frame.copy_from_slice(&self.beat_fx.process([frame[0], frame[1]]));
@@ -2550,6 +2585,9 @@ impl Mixer {
             self.shared
                 .cross_position
                 .store(self.crossfader.to_bits(), Ordering::Relaxed);
+            self.shared
+                .rendered_frames
+                .fetch_add(frames as u64, Ordering::Relaxed);
         }
 
         for (sample, shared) in self.samples.iter().zip(&self.shared.samples) {

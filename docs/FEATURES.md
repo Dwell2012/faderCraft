@@ -7,6 +7,8 @@
 - [x] Beat and key sync use a single eligible master deck. Automatic sync
       favours the longest-playing deck; Shift + Sync picks the master explicitly.
       The master never follows another deck.
+- [x] fcScript `match_tempo` makes a one-shot tempo match to that master
+      without moving beat phase or enabling continuous Sync.
 
 - [x] Beat Jump keeps the waveform refreshing through audio callback delivery
       in either direction, including while the deck is paused.
@@ -289,24 +291,34 @@ Feature set modelled on Mixed In Key 10.
 - [x] Rename files from tags using a format template (files stay in their
       folder)
 
-### Flow (set planning)
+### Flow (set planning and playback)
 
-- [~] Timeline editor with four lanes, matching the decks: place tracks,
-      move them between lanes, and trim either end (built; planning only, no
-      audio)
+- [~] Top-level Flow tab with four private F1–F4 lanes: place tracks,
+      move them between lanes, and trim either end (playback uses the saved
+      timing; editor preview runs the saved Flow)
 - [x] Trim snaps to the track's bars; a moved clip snaps to other clips' edges
 - [~] Transition notes where one track comes in over another: tempo change
       and whether the keys mix
 - [~] Add tracks by double-click (appended with a typical overlap) or by
       dragging onto a lane
-- [ ] Export a flow to a playlist, or load it onto the decks in order
-- [~] Player in the editor for one track at a time: whole-track waveform,
-      cue point flags, jump between cues, add and delete cues (it plays
-      through its own output, not the decks' headphone cue)
+- [~] Import a playlist into an editable Flow in playlist order, including
+      repeated tracks; Flow mode loads clips onto private decks and plays timed
+      cuts, with overlap volume controlled by fcScript (playlist export pending)
+- [~] Per-deck Flow automation lanes for Volume, Mute, EQ Low/Mid/High,
+      CFX and Deck FX. Points save with the Flow; continuous parameters interpolate
+      and discrete parameters hold values. Active lanes sample the Flow clock at
+      up to 60 Hz and dispatch through fcScript. Point drags and numeric edits update playback live; removing a lane restores the parameter default. Curves use a smoothed stroke and Jump points show a vertical connector. The typed script panel is removed.
+- [~] Selected-track view in the editor: whole-track waveform and Flow position,
+      cue point flags, jump between cues, add and delete cues
 - [x] Opens on a new flow; saved flows are picked from a dropdown
-- [ ] Preview transitions in the editor (needs sync and crossfade)
+- [~] Preview transitions and automation from a selected point in the editor,
+      including overlapping decks. Edits take effect when playback is restarted;
+      seamless live rescheduling remains pending.
 - [~] Waveforms and cue points on clips (cue points and energy are drawn,
-      and trims snap to cue points; no waveforms)
+      trims snap to cue points, compact frequency-coloured waveforms and
+      short track beat ticks appear at beat-detail zoom)
+- [x] Timeline zoom reaches individual beats, with a Kick detail shortcut
+      focused on the selected clip or first transition
 - [x] Delete or Backspace removes the selected clip
 - [~] Stretch a clip to another tempo by dragging its edge, with a Stretch
       toggle (Shift+M) and Alt for the other mode; snaps to whole BPM and to
@@ -1056,3 +1068,7 @@ lookahead and device/output buffering still apply. No device latency is removed.
 - [x] Sampler captures one deck's enabled stem mix into a named-bank slot. Source A–D and active-loop/1–32 beat length controls; selection and gain levels are frozen, stereo is preserved, and other decks/master are excluded. Existing deck-pad captures also respect stem gains. [Source-time/pre-fader capture; deck FX, EQ and tempo changes are not baked in.]
 
 - [x] Vinyl jog held-stop discards accumulated unread travel after 80 ms without wheel motion while touch remains down. Audio holds at the actual read head; resumed movement rebases there and lifting after the hold does not seek ahead. Waveform prediction is disabled during scratching. [Hardware retest pending.]
+
+- [x] Flow owns a saved master BPM and a fixed grid from time zero, independent of every clip; all clips, including the first, can be positioned against it. Clips follow its BPM unless manually stretched, snapping uses each track's saved grid, and zoom completes any active drag before rescaling. The collapsible master tempo lane above the fixed-left F1–F4 labels supports persistent BPM points, dragging, and Ctrl-drag Bézier handles; playback samples the curve through fcScript eight times per beat. The editor has two-axis scrollbars, a top Move/Slice toolstrip, and transport directly below the timeline. Slices preserve continuous playback and move later scripts to the right-hand clip.
+- [x] Flow playback uses private F1–F4 decks and an audio-frame transport clock. Their output is summed into one fifth mixer channel with its own level for a handoff to Perform; A–D remain available and untouched. The Flow editor is a top-level tab.
+- [~] F1–F4 support persistent Deck FX automation points and effect settings. Seeking rebuilds the effect state before the cursor. Effect selection and parameter presets are available from the layer menu; finer value editing remains pending.

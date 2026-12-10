@@ -150,6 +150,7 @@ pub struct Engine {
     loaded_rx: mpsc::Receiver<Loaded>,
     output_description: String,
     _stream: Option<cpal::Stream>,
+    flow_engine: Option<Box<Engine>>,
     #[cfg(windows)]
     exclusive_stream: Option<wasapi_output::Stream>,
 }
@@ -180,7 +181,10 @@ impl Engine {
             .description()
             .map(|d| d.name().to_owned())
             .unwrap_or_default();
-        let (mut engine, mixer) = Self::headless(config.sample_rate());
+        let (mut engine, mut mixer) = Self::headless(config.sample_rate());
+        let (flow_engine, flow_mixer) = Self::headless(config.sample_rate());
+        mixer.attach_flow_bus(flow_mixer);
+        engine.flow_engine = Some(Box::new(flow_engine));
         engine.output_description = format!(
             "{} · {} · {} Hz · {}",
             if asio { "ASIO" } else { "System audio" },
@@ -333,6 +337,7 @@ impl Engine {
             loaded_rx,
             output_description: "Offline".into(),
             _stream: None,
+            flow_engine: None,
             #[cfg(windows)]
             exclusive_stream: None,
         };
@@ -400,6 +405,17 @@ impl Engine {
     }
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Four private Flow decks, rendered as a single fifth mixer channel.
+    pub fn flow_engine(&mut self) -> Option<&mut Engine> {
+        self.flow_engine.as_deref_mut()
+    }
+
+    pub fn flow_audio_seconds(&self) -> f64 {
+        self.flow_engine.as_ref().map_or(0., |engine| {
+            engine.shared.rendered_frames() as f64 / engine.sample_rate as f64
+        })
     }
 
     /// The track loaded on a deck, for drawing its waveform.
@@ -705,6 +721,13 @@ impl Engine {
                 let level = unit_level(level)?;
                 self.send(Command::SamplerGain { level })?;
                 self.sampler_gain = level;
+                Ok(())
+            }
+            Action::Mixer {
+                action: MixerAction::SetFlowGain { level },
+            } => {
+                let level = unit_level(level)?;
+                self.send(Command::FlowGain { level })?;
                 Ok(())
             }
             Action::Mixer {
@@ -1607,6 +1630,50 @@ impl Engine {
                 self.decks[deck].volume = level;
                 Ok(())
             }
+            DeckAction::Reset => {
+                self.apply_deck(deck, DeckAction::SetVolume { level: 0. })?;
+                let mode = self.decks[deck].eq_mode;
+                self.send(Command::EqMode {
+                    deck,
+                    mode,
+                    eq: [1.; 3],
+                })?;
+                self.decks[deck].eq = [1.; 3];
+                self.decks[deck].stem_gains = [1.; 4];
+                for slot in 0..djcraft_protocol::EFFECT_SLOTS {
+                    let effect = self.decks[deck].effects[slot];
+                    if effect.enabled {
+                        self.apply_deck(
+                            deck,
+                            DeckAction::SetEffect {
+                                slot: slot as u8,
+                                effect: djcraft_protocol::EffectState {
+                                    enabled: false,
+                                    ..effect
+                                },
+                            },
+                        )?;
+                    }
+                }
+                for stem in 0..4 {
+                    let effect = self.decks[deck].stem_effects[stem];
+                    if effect.enabled {
+                        self.apply_deck(
+                            deck,
+                            DeckAction::SetStemEffect {
+                                stem: stem as u8,
+                                effect: djcraft_protocol::EffectState {
+                                    enabled: false,
+                                    ..effect
+                                },
+                            },
+                        )?;
+                    }
+                }
+                let mut colour = self.decks[deck].colour_fx;
+                colour.position = 0.5;
+                self.apply_deck(deck, DeckAction::SetColourFx { state: colour })
+            }
             DeckAction::SetEqMode { mode } => {
                 self.send(Command::EqMode {
                     deck,
@@ -1970,6 +2037,73 @@ fn unit_level(level: f32) -> Result<f32, Rejection> {
 #[cfg(test)]
 mod rhythm_readiness_tests {
     use super::*;
+
+    #[test]
+    fn flow_bus_is_independent_of_perform_decks_and_has_its_own_gain() {
+        let (mut perform, mut mixer) = Engine::headless(8_000);
+        let (mut flow, flow_mixer) = Engine::headless(8_000);
+        mixer.attach_flow_bus(flow_mixer);
+        flow.load_track(
+            0,
+            Arc::new(Track::from_samples("flow", 8_000, vec![0.25; 16_000])),
+        )
+        .unwrap();
+        flow.apply(
+            Role::Host,
+            Action::Deck {
+                deck: 0,
+                action: DeckAction::Play,
+            },
+        )
+        .unwrap();
+        let mut output = vec![0.; 4_096];
+        mixer.render(&mut output);
+        assert!(output.iter().any(|sample| sample.abs() > 0.01));
+        assert!(!perform.state().decks[0].playing);
+        assert!(flow.state().decks[0].playing);
+        assert_eq!(flow.shared.rendered_frames(), 2_048);
+
+        perform
+            .apply(
+                Role::Host,
+                Action::Mixer {
+                    action: MixerAction::SetFlowGain { level: 0. },
+                },
+            )
+            .unwrap();
+        output.fill(0.);
+        mixer.render(&mut output);
+        // The fifth-channel fader slews over its first audio block.
+        output.fill(0.);
+        mixer.render(&mut output);
+        assert!(output.iter().all(|sample| sample.abs() < 0.001));
+        assert!(flow.state().decks[0].playing);
+    }
+
+    #[test]
+    fn reset_silences_and_centres_the_deck_and_disables_effects() {
+        let (mut engine, _) = Engine::headless(8000);
+        engine.decks[0].volume = 0.8;
+        engine.decks[0].eq = [0.2, 1.5, 0.];
+        engine.decks[0].effects[0].enabled = true;
+        engine.decks[0].stem_effects[0].enabled = true;
+        engine.decks[0].colour_fx.position = 0.9;
+        engine
+            .apply(
+                Role::Host,
+                Action::Deck {
+                    deck: 0,
+                    action: DeckAction::Reset,
+                },
+            )
+            .unwrap();
+        let deck = &engine.state().decks[0];
+        assert_eq!(deck.volume, 0.);
+        assert_eq!(deck.eq, [1.; 3]);
+        assert!(deck.effects.iter().all(|effect| !effect.enabled));
+        assert!(deck.stem_effects.iter().all(|effect| !effect.enabled));
+        assert!(!deck.colour_fx.active());
+    }
 
     #[test]
     fn asynchronous_track_load_keeps_the_grid_supplied_while_decoding() {
